@@ -76,6 +76,8 @@ class CleanupTempFilesTests(unittest.TestCase):
                 out / "Vice_Clip_1.trim.mp4",
                 out / "Vice_Clip_2.wm.mp4",
                 out / "Replay_x.mp4.fix.mp4",
+                out / "Vice_Clip_1.trimming-head.mp4",
+                out / "Vice_Clip_1.trimming-parts.txt",
             ]
             for p in stale:
                 p.write_bytes(b"partial")

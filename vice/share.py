@@ -24,6 +24,7 @@ import glob
 import html
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -33,8 +34,10 @@ import subprocess
 import tempfile
 from dataclasses import asdict
 from datetime import datetime
+from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Coroutine, Iterable, Optional
+from typing import Callable, Coroutine, Iterable, NamedTuple, Optional
 from urllib.parse import quote, urlsplit
 
 from importlib.resources import files as _pkg_files
@@ -728,6 +731,268 @@ async def _trim_result_problem(path: Path) -> str:
     if complaint:
         return f"cannot decode its first frame ({complaint})"
     return ""
+
+
+@lru_cache(maxsize=4)
+def _ffmpeg_help(topic: str) -> str:
+    """ffmpeg's help on *topic*. Raises when ffmpeg cannot be asked, which
+    lru_cache does not keep, so a timeout under load is asked again on the
+    next trim."""
+    return subprocess.run(
+        ["ffmpeg", "-hide_banner", "-h", topic], stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, timeout=5.0, check=True,
+    ).stdout
+
+
+def _ffmpeg_can_smart_cut() -> bool:
+    """Whether ffmpeg has what a smart cut needs: the noise bitstream
+    filter's drop option, which cuts copied streams exactly by timestamp
+    (ffmpeg 5.0; 4.4, Ubuntu 22.04's, has only dropamount), and -fps_mode,
+    which keeps a re-encoded part's frame times as they are (ffmpeg 5.1)."""
+    try:
+        noise, options = _ffmpeg_help("bsf=noise"), _ffmpeg_help("long")
+    except Exception as exc:
+        log.debug("ffmpeg -h failed: %s", exc)
+        return False
+
+    def has(help_text: str, option: str) -> bool:
+        return any(line.split()[:1] in ([option], [option + "[:<stream_spec>]"])
+                   for line in help_text.splitlines())
+    return has(noise, "-drop") and has(options, "-fps_mode")
+
+
+class _VideoPackets(NamedTuple):
+    """The first video stream of a clip, as a smart cut needs it."""
+    codec: str
+    pix_fmt: str
+    time_base: Fraction
+    reorder: bool                      # frames are decoded ahead of display (B-frames)
+    hdr: bool
+    packets: list[tuple[int, bool]]    # (pts, keyframe) in decode order
+    at_end: bool                       # the listing reached the end of the clip
+    start: Fraction = Fraction(0)      # format start_time, where -ss 0 seeks to
+
+
+class _SmartCutPlan(NamedTuple):
+    """Which frames a smart cut re-encodes and which it copies, as pts in the
+    clip's time base. head: first shown frame -> first keyframe (re-encoded);
+    middle: that keyframe -> mid_end (copied); tail: mid_end -> the out-point
+    (re-encoded, only for B-frame clips)."""
+    first: int
+    keyframe: int
+    mid_end: int
+    head: int
+    middle: int
+    tail: int
+    shown: list[int]
+
+
+# Encoders a smart cut may re-encode the head and tail with: same codec as the
+# clip, and tested joined to copied gpu-screen-recorder footage. VAAPI is left
+# out until it has been tried on AMD and Intel; those machines use software.
+_SMART_CUT_ENCODERS = {
+    "h264": ("h264_nvenc", "libx264"),
+    "hevc": ("hevc_nvenc", "libx265"),
+    "av1":  ("av1_nvenc", "libsvtav1"),
+}
+# H.264 and HEVC carry their parameter sets in the stream after the join, so
+# each part's own sets reach the decoder (avc3 / hev1). Without that, an HEVC
+# tail copied from the recorder decodes against the head's sets and breaks.
+_SMART_CUT_ANNEX_B = {"h264": ("h264_mp4toannexb", "avc3"), "hevc": ("hevc_mp4toannexb", "hev1")}
+_SMART_CUT_PIX_FMTS = {"yuv420p": ("yuv420p", "yuv420p"), "yuv420p10le": ("p010le", "yuv420p10le")}
+
+
+async def _video_packets(path: Path, start: float, end: float) -> Optional[_VideoPackets]:
+    """The video packets of *path* from the keyframe at or before *start* to a
+    little past *end* (seconds after the clip's start, as -ss counts them),
+    or None when ffprobe cannot say."""
+    # Only the first video stream is cut; a clip with more keeps the full path,
+    # which carries every stream across. ffprobe prints the clip's start in
+    # whole microseconds, as ffmpeg keeps it for -ss.
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "v",
+            "-show_entries", "stream=index:format=start_time", "-of", "json", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await communicate_with_timeout(proc, timeout=60)
+    except (asyncio.TimeoutError, OSError) as exc:
+        log.debug("Stream listing of %s failed: %s", path.name, exc)
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(out or b"{}")
+        origin = str(data.get("format", {}).get("start_time", "0"))
+        origin_time = Fraction(origin) if origin != "N/A" else Fraction(0)
+    except ValueError:
+        return None
+    if len(data.get("streams", [])) != 1:
+        return None
+    # -read_intervals counts from timestamp zero, not from the clip's start.
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-read_intervals", f"{max(float(origin_time) + start, 0.0):.6f}%"
+                           f"{float(origin_time) + end + 10.0:.6f}",
+        "-show_entries", "stream=codec_name,pix_fmt,time_base,has_b_frames,color_transfer"
+        ":packet=pts,flags", "-of", "json", str(path),
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await communicate_with_timeout(proc, timeout=60)
+    except (asyncio.TimeoutError, OSError) as exc:
+        log.debug("Packet listing of %s failed: %s", path.name, exc)
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(out or b"{}")
+        stream = data["streams"][0]
+        packets = [(int(p["pts"]), "K" in p.get("flags", ""))
+                   for p in data.get("packets", []) if str(p.get("pts", "N/A")) != "N/A"]
+        time_base = Fraction(stream["time_base"])
+    except (ValueError, KeyError, IndexError, ZeroDivisionError):
+        return None
+    if not packets:
+        return None
+    # has_b_frames comes from the first parameter sets only, and a clip that
+    # was smart cut before starts with a re-encoded part without B-frames, so
+    # the packets themselves say whether any are shown out of decode order.
+    reorder = bool(int(stream.get("has_b_frames") or 0)) or any(
+        b < a for (a, _), (b, _) in zip(packets, packets[1:]))
+    return _VideoPackets(
+        codec=stream.get("codec_name", ""), pix_fmt=stream.get("pix_fmt", ""),
+        time_base=time_base, reorder=reorder,
+        hdr=stream.get("color_transfer") in ("smpte2084", "arib-std-b67"),
+        packets=packets, start=origin_time,
+        at_end=(max(p for p, _ in packets) * time_base
+                < origin_time + Fraction(end).limit_denominator(10**9)))
+
+
+def _smart_cut_plan(video: _VideoPackets, start: float, end: float) -> Optional[_SmartCutPlan]:
+    """Split the trim at keyframes, or None when a smart cut would not be
+    exact: no keyframe inside the trim, or an open GOP (frames decoded after a
+    keyframe but shown before it, which would reference frames the cut
+    removed). *start* and *end* count from the clip's start, as -ss does."""
+    tb = video.time_base
+    lo = video.start + Fraction(start).limit_denominator(10**9)
+    hi = video.start + Fraction(end).limit_denominator(10**9)
+    shown = sorted(pts for pts, _ in video.packets if lo <= pts * tb < hi)
+    if not shown:
+        return None
+    first = shown[0]
+    keys = sorted(pts for pts, key in video.packets if key and first <= pts and pts * tb < hi)
+    if not keys:
+        return None
+
+    def leading_pictures(key_pts: int) -> bool:
+        at = next(i for i, (pts, key) in enumerate(video.packets) if key and pts == key_pts)
+        return any(pts < key_pts for pts, _ in video.packets[at + 1:at + 64])
+
+    keyframe = keys[0]
+    if leading_pictures(keyframe):
+        return None
+    # A copy of a B-frame stream keeps the frames that references after the
+    # out-point need, so it cannot stop exactly on it: copy up to the last
+    # keyframe instead (the out-point itself, when it falls on one) and
+    # re-encode the rest.
+    mid_end = shown[-1] + 1
+    if video.reorder and not video.at_end:
+        later = sorted(pts for pts, key in video.packets
+                       if key and keyframe < pts and pts * tb <= hi)
+        if not later or leading_pictures(later[-1]):
+            return None
+        mid_end = later[-1]
+    head = sum(1 for pts in shown if pts < keyframe)
+    middle = sum(1 for pts in shown if keyframe <= pts < mid_end)
+    return _SmartCutPlan(first=first, keyframe=keyframe, mid_end=mid_end, head=head,
+                         middle=middle, tail=len(shown) - head - middle, shown=shown)
+
+
+def _seek_nudge(tb: Fraction) -> Fraction:
+    """How far before a frame to seek so the seek lands on that frame: -ss
+    is rounded to microseconds and then to the clip's ticks, and a target
+    that rounds back onto a keyframe's decode time skips the frames shown
+    before it. A tick and half a millisecond is less than a frame at 240 fps."""
+    return tb + Fraction(1, 2000)
+
+
+def _seconds(pts: int, tb: Fraction) -> str:
+    return f"{float(pts * tb):.9f}"
+
+
+async def _packet_times(path: Path, ignore_edit_list: bool = False) -> list[float]:
+    """Presentation times of the video packets of *path*, in order, or [] when
+    ffprobe cannot say. With *ignore_edit_list*, every packet in the file,
+    including any an edit list hides."""
+    cmd = ["ffprobe", "-v", "error", *(["-ignore_editlist", "1"] if ignore_edit_list else []),
+           "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+           str(path)]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await communicate_with_timeout(proc, timeout=60)
+    except (asyncio.TimeoutError, OSError) as exc:
+        log.debug("Packet times of %s failed: %s", path.name, exc)
+        return []
+    times = []
+    for value in (out or b"").decode(errors="replace").split():
+        try:
+            times.append(float(value.strip(",")))
+        except ValueError:
+            continue
+    return sorted(times)
+
+
+_THUMB_FRAME = 64 * 36 * 3 // 2        # one 64x36 4:2:0 frame
+
+
+async def _decode_small(path: Path, at: float, frames: int,
+                        tb: Fraction) -> Optional[bytes]:
+    """*frames* small frames of *path* from the timestamp *at* on (not counted
+    from the file's start, which a trimmed clip moves), or None when ffmpeg
+    complains about any of them. *tb* is the clip's time base: in ffmpeg's
+    default of 1/fps, two frames closer than that (as gpu-screen-recorder's
+    -fm content writes them) share a tick, and the muxer complains."""
+    cmd = ["ffmpeg", "-v", "error", "-seek_timestamp", "1", "-ss", f"{max(at, 0.0):.6f}",
+           "-i", str(path), "-map", "0:v:0", "-frames:v", str(frames),
+           "-vf", "scale=64:36,format=yuv420p", "-fps_mode", "passthrough",
+           "-enc_time_base:v", f"{tb.numerator}:{tb.denominator}", "-f", "rawvideo", "-"]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await communicate_with_timeout(proc, timeout=60)
+    except (asyncio.TimeoutError, OSError) as exc:
+        log.debug("Join check of %s failed: %s", path.name, exc)
+        return None
+    if proc.returncode != 0 or (err or b"").strip() or len(out or b"") != _THUMB_FRAME * frames:
+        return None
+    return out
+
+
+async def _smart_cut_joins_match(result: Path, source: Path, plan: _SmartCutPlan,
+                                 tb: Fraction, lead: Fraction) -> bool:
+    """Whether the frames on both sides of every join, and the last frames,
+    decode cleanly and look like the source's. A join can decode without an
+    error and still be wrong, so the pictures are compared, small: a
+    re-encoded frame differs by well under one level on average, a broken one
+    by far more. *lead* is where the result's first frame is."""
+    nudge = _seek_nudge(tb)
+    joins = [plan.shown.index(j) - 2
+             for j, used in ((plan.keyframe, plan.head), (plan.mid_end, plan.tail)) if used]
+    for at in sorted({max(i, 0) for i in (*joins, len(plan.shown) - 4)}):
+        frames = min(4, len(plan.shown) - at)
+        since = (plan.shown[at] - plan.first) * tb
+        ours = await _decode_small(result, float(lead + since - nudge), frames, tb)
+        theirs = await _decode_small(source, float(plan.shown[at] * tb - nudge), frames, tb)
+        if ours is None or theirs is None:
+            return False
+        for n in range(frames):
+            a = ours[n * _THUMB_FRAME:(n + 1) * _THUMB_FRAME]
+            b = theirs[n * _THUMB_FRAME:(n + 1) * _THUMB_FRAME]
+            if sum(abs(x - y) for x, y in zip(a, b)) / _THUMB_FRAME > 3:
+                return False
+    return True
 
 
 _PREVIEW_TIMEOUT = 300
@@ -2095,6 +2360,170 @@ class ShareServer:
              "error": "A trim is already running on this clip. Wait for it to finish."},
             status=409)
 
+    async def _smart_cut(self, path: Path, tmp: Path, start: float, end: float,
+                         run: Callable[[list[str], int], Coroutine[None, None, tuple[bool, str]]],
+                         ) -> bool:
+        """Trim *path* into *tmp* re-encoding only the frames before the first
+        keyframe in the trim (and, for B-frame clips, after the last one) and
+        copying the rest. True when *tmp* holds a result that passed every
+        check; False leaves the trim to the copy and full re-encode below.
+
+        A plain copy has to start on the keyframe before the in-point and keeps
+        that lead-in in the file under an edit list, and a full re-encode
+        costs minutes on a long 4K trim. This starts exactly on the in-point,
+        keeps nothing from before it, and leaves almost all of the picture
+        untouched.
+        """
+        if (not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end)
+                or path.suffix.lower() != ".mp4"
+                or not await asyncio.to_thread(_ffmpeg_can_smart_cut)):
+            return False
+        video = await _video_packets(path, start, end)
+        if (video is None or video.hdr or video.pix_fmt not in _SMART_CUT_PIX_FMTS
+                or video.codec not in _SMART_CUT_ENCODERS or video.time_base.numerator != 1
+                # ffmpeg writes at least 10000; a timescale under 1000 ticks a
+                # second cannot place the video's lead closely enough for sync.
+                or video.time_base.denominator < 1000):
+            return False
+        plan = _smart_cut_plan(video, start, end)
+        if plan is None or not (plan.head or plan.tail):
+            return False    # nothing to re-encode: the copy below is exact
+        # ffmpeg writes the middle's HEVC parameter sets in front of a
+        # re-encoded tail after B-frames, and the tail then decodes wrong
+        # without a single error, so those clips keep the full re-encode.
+        if video.codec == "hevc" and plan.tail:
+            return False
+        allowed = _SMART_CUT_ENCODERS[video.codec]
+        encoders = [e for e in await asyncio.to_thread(_trim_encoder_candidates, video.codec)
+                    if e in allowed]
+        if not encoders:
+            return False
+
+        tb = video.time_base
+        nudge = _seek_nudge(tb)
+        annex_b, tag = _SMART_CUT_ANNEX_B.get(video.codec, ("", ""))
+        tag_args = ["-tag:v", tag] if tag else []
+        # Every part keeps the clip's own timescale: the concat demuxer does
+        # not rescale between parts, and a part in another one is mistimed.
+        timescale = ["-video_track_timescale", str(tb.denominator)]
+        parts = {name: path.with_name(f"{path.stem}.trimming-{name}.mp4")
+                 for name in ("head", "middle", "tail")}
+        listing = path.with_name(f"{path.stem}.trimming-parts.txt")
+        bitrate = await _video_bitrate(path)
+
+        # The source is read by timestamp (-seek_timestamp), the way the
+        # packet listing counts, whatever the clip's start_time.
+        def reencode(encoder: str, at: int, frames: int, dest: Path) -> list[str]:
+            pre, out = _trim_encoder_args(encoder, bitrate)
+            pix_fmt = _SMART_CUT_PIX_FMTS[video.pix_fmt][0 if encoder.endswith("_nvenc") else 1]
+            return [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", *pre, "-seek_timestamp", "1",
+                "-ss", f"{max(float(at * tb - nudge), 0.0):.6f}", "-i", str(path),
+                "-map", "0:v:0", "-frames:v", str(frames), "-vf", "setpts=PTS-STARTPTS",
+                # In the clip's own time base, a frame that falls between two
+                # ticks of 1/fps keeps its exact time instead of being rounded.
+                "-fps_mode", "passthrough", "-enc_time_base:v", f"1:{tb.denominator}",
+                *out, "-pix_fmt", pix_fmt, "-bf", "0",
+                "-g", "100000", "-an", *(["-bsf:v", annex_b] if annex_b else []), *tag_args,
+                *timescale, "-y", str(dest),
+            ]
+
+        done = False
+        try:
+            length = (plan.mid_end - plan.keyframe) * tb
+            # Half a tick early, so rounding the cutoff to nine decimals can
+            # never keep the frame at mid_end.
+            cutoff = (plan.mid_end - plan.keyframe - Fraction(1, 2)) * tb
+            drop_after = f"noise=drop=gte(pts*tb\\,{float(cutoff):.9f})"
+            ok, err = await run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-seek_timestamp", "1",
+                # -ss is read to the microsecond. Rounded up, it can never
+                # fall short of a keyframe that lies between microseconds, and
+                # the seek still lands on that keyframe.
+                "-ss", f"{math.ceil(plan.keyframe * tb * 1_000_000) / 1_000_000:.6f}",
+                "-i", str(path), "-map", "0:v:0",
+                "-t", f"{float(length) + 3:.6f}", "-c", "copy",
+                "-bsf:v", ",".join(([annex_b] if annex_b else []) + [drop_after]),
+                *tag_args, *timescale, "-an", "-y", str(parts["middle"]),
+            ], 900)
+            if not ok:
+                log.info("Smart cut of %s could not copy: %s", path.name, err)
+                return False
+            for encoder in encoders:
+                ok = True
+                if plan.head:
+                    ok, err = await run(reencode(encoder, plan.first, plan.head, parts["head"]), 900)
+                if ok and plan.tail:
+                    ok, err = await run(reencode(encoder, plan.mid_end, plan.tail, parts["tail"]), 900)
+                if ok:
+                    # Not remembered for the full re-encode: this list leaves
+                    # VAAPI out, and an encoder refusing these few frames (10-bit,
+                    # say) says nothing about the clips the full re-encode gets.
+                    break
+                log.info("Smart cut of %s with %s failed: %s", path.name, encoder, err)
+            if not ok:
+                return False
+
+            def entry(part: Path) -> str:
+                return "file '" + str(part).replace("'", "'\\''") + "'"
+            lines = []
+            if plan.head:
+                lines += [entry(parts["head"]), f"duration {_seconds(plan.keyframe - plan.first, tb)}"]
+            lines.append(entry(parts["middle"]))
+            if plan.tail:
+                lines += [f"duration {_seconds(plan.mid_end - plan.keyframe, tb)}",
+                          entry(parts["tail"])]
+            listing.write_text("\n".join(lines) + "\n")
+            # The video starts where its first frame falls after the in-point,
+            # as in a re-encode, so it stays in sync with the audio. The parts
+            # hold exactly the planned frames, so only the audio is cut to
+            # length: an output -t would also drop a last frame that lies a
+            # fraction of a microsecond before the out-point.
+            lead = plan.first * tb - video.start - Fraction(start).limit_denominator(10**9)
+            ok, err = await run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-itsoffset", f"{float(lead):.9f}", "-f", "concat", "-safe", "0",
+                "-i", str(listing), "-ss", str(start), "-t", str(end - start), "-i", str(path),
+                "-map", "0:v", "-map", "1:a?", "-c", "copy", *tag_args, *timescale,
+                # The video's lead is an edit, kept in the movie timescale:
+                # ffmpeg 6.1 rounds it to its default milliseconds otherwise.
+                "-movie_timescale", str(tb.denominator),
+                "-bsf:a", "noise=drop=lt(pts\\,0)", "-movflags", "+faststart",
+                "-y", str(tmp),
+            ], 900)
+            if not ok:
+                log.info("Smart cut of %s could not join: %s", path.name, err)
+                return False
+
+            want = [float((pts - plan.first) * tb + lead) for pts in plan.shown]
+            shown = await _packet_times(tmp)
+            in_file = await _packet_times(tmp, ignore_edit_list=True)
+            # Each frame lands on the nearest tick of the clip's timescale;
+            # ffprobe prints whole microseconds.
+            drift = max((abs(a - b) for a, b in zip(shown, want)), default=0.0)
+            if (len(shown) != len(want) or len(in_file) != len(want)
+                    or drift > float(tb) / 2 + 0.000003):
+                log.info("Smart cut of %s gave %d frames (%d in the file) for %d, "
+                         "%.3f ms off", path.name, len(shown), len(in_file), len(want),
+                         drift * 1000)
+                return False
+            if not await _smart_cut_joins_match(tmp, path, plan, tb, lead):
+                log.info("Smart cut of %s does not match its source at a join", path.name)
+                return False
+            problem = await _trim_result_problem(tmp)
+            if problem:
+                log.info("Smart cut of %s %s", path.name, problem)
+                return False
+            log.info("Smart cut %s: re-encoded %d + %d frames, copied %d",
+                     path.name, plan.head, plan.tail, plan.middle)
+            done = True
+            return True
+        finally:
+            for part in (*parts.values(), listing):
+                part.unlink(missing_ok=True)
+            if not done:
+                tmp.unlink(missing_ok=True)
+
     async def _trim_clip(self, req: web.Request, slug: str, path: Path) -> web.Response:
         body  = await req.json()
         start = float(body.get("start", 0))
@@ -2150,6 +2579,9 @@ class ShareServer:
             except asyncio.TimeoutError:
                 return False, "ffmpeg timed out"
 
+        if await self._smart_cut(path, tmp, start, end, _run):
+            return await self._finish_trim(slug, path, tmp, start, end, as_copy)
+
         # Copy first: it is instant and lossless, and a cut that lands on a
         # keyframe needs nothing else. When the copy would not play, re-encode
         # into the clip's own codec, which is the only way to give the exact
@@ -2190,6 +2622,12 @@ class ShareServer:
             return web.json_response(
                 {"ok": False, "error": err or problem or "trim failed"})
 
+        return await self._finish_trim(slug, path, tmp, start, end, as_copy)
+
+    async def _finish_trim(self, slug: str, path: Path, tmp: Path, start: float, end: float,
+                           as_copy: bool) -> web.Response:
+        """Put the checked trim in *tmp* in place of the clip, or beside it as
+        a new clip when *as_copy*."""
         kept_keys = keystore.load_sidecar(slug)
         if as_copy:
             target = _trimmed_copy_path(path)

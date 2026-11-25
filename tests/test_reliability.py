@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
@@ -139,6 +140,24 @@ class MediaProbeLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_packet_cancel_reaps_child(self):
         await self._interrupted_probe(share._first_video_packet, cancel=True)
+
+    async def test_packet_listing_timeout_reaps_child(self):
+        await self._interrupted_probe(lambda path: share._video_packets(path, 1.0, 2.0), cancel=False)
+
+    async def test_packet_listing_cancel_reaps_child(self):
+        await self._interrupted_probe(lambda path: share._video_packets(path, 1.0, 2.0), cancel=True)
+
+    async def test_packet_times_timeout_reaps_child(self):
+        await self._interrupted_probe(share._packet_times, cancel=False)
+
+    async def test_packet_times_cancel_reaps_child(self):
+        await self._interrupted_probe(share._packet_times, cancel=True)
+
+    async def test_join_decode_timeout_reaps_child(self):
+        await self._interrupted_probe(lambda path: share._decode_small(path, 1.0, 4, Fraction(1, 15360)), cancel=False)
+
+    async def test_join_decode_cancel_reaps_child(self):
+        await self._interrupted_probe(lambda path: share._decode_small(path, 1.0, 4, Fraction(1, 15360)), cancel=True)
 
     async def test_decode_timeout_reaps_child(self):
         await self._interrupted_probe(share._decode_complaint, cancel=False)

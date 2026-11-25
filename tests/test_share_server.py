@@ -1087,6 +1087,14 @@ class DiscordCopyTests(unittest.IsolatedAsyncioTestCase):
                              ["Vice_Clip_8_123_456.mp4"])
 
 
+def _full_reencode_only():
+    """Turn smart cut off, so a trim between keyframes takes the copy and the
+    full re-encode, which these tests were written for."""
+    import vice.share as share_mod
+    return mock.patch.object(share_mod.ShareServer, "_smart_cut",
+                             new=mock.AsyncMock(return_value=False))
+
+
 @unittest.skipUnless(ShareServer is not None, "aiohttp is not installed")
 class TrimKeyframeTests(unittest.IsolatedAsyncioTestCase):
     """Regression tests for #172. A stream copy that starts between keyframes
@@ -1227,6 +1235,7 @@ class TrimKeyframeTests(unittest.IsolatedAsyncioTestCase):
             req.match_info = {"slug": "Vice_Clip_1"}
             req.json = mock.AsyncMock(return_value={"start": 2.0, "end": 4.0})
             with mock.patch.object(share_mod, "_purge_slug_thumbs"), \
+                 _full_reencode_only(), \
                  mock.patch.object(share_mod, "_purge_slug_proxies"), \
                  mock.patch.object(server, "_broadcast_clip", new=mock.AsyncMock()):
                 resp = await server._api_trim(req)
@@ -1490,6 +1499,498 @@ class LocalRequestGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 404)
 
 
+def _smart_cut_possible() -> bool:
+    """ffmpeg 5.1 or later (the noise filter's drop option, -fps_mode) and libx264."""
+    if ShareServer is None or not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        return False
+    import vice.share as share_mod
+    encoders = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True,
+                              text=True).stdout
+    return share_mod._ffmpeg_can_smart_cut() and " libx264 " in encoders
+
+
+def _full_reencode_ran(commands: list) -> bool:
+    """Whether a trim re-encoded all of it: the re-encode drops the copied
+    audio's lead-in with an output-side -ss 0 after the input."""
+    return any(c[i] == "-ss" and c[i + 1] == "0" for c in commands for i in range(len(c) - 1))
+
+
+@unittest.skipUnless(ShareServer is not None, "aiohttp is not installed")
+class SmartCutPlanTests(unittest.TestCase):
+    """Where a smart cut splits a trim, worked out from a packet listing."""
+
+    @staticmethod
+    def _video(packets, reorder=False, at_end=False, start=0):
+        import vice.share as share_mod
+        from fractions import Fraction
+        return share_mod._VideoPackets(codec="h264", pix_fmt="yuv420p", time_base=Fraction(1, 30),
+                                       reorder=reorder, hdr=False, packets=packets, at_end=at_end,
+                                       start=Fraction(start))
+
+    @staticmethod
+    def _gop(frames=150, every=30):
+        """Frames at 30 fps in display order, a keyframe every *every*."""
+        return [(n, n % every == 0) for n in range(frames)]
+
+    def test_the_head_runs_to_the_first_keyframe_and_the_rest_is_copied(self):
+        import vice.share as share_mod
+        plan = share_mod._smart_cut_plan(self._video(self._gop()), 1.5, 4.0)
+        self.assertEqual((plan.first, plan.keyframe), (45, 60))
+        self.assertEqual((plan.head, plan.middle, plan.tail), (15, 60, 0))
+        self.assertEqual(plan.shown, list(range(45, 120)))
+
+    def test_b_frames_end_on_the_last_keyframe_and_re_encode_the_rest(self):
+        """A copy of B-frames cannot stop exactly on the out-point."""
+        import vice.share as share_mod
+        plan = share_mod._smart_cut_plan(self._video(self._gop(), reorder=True), 1.5, 4.5)
+        self.assertEqual(plan.mid_end, 120)
+        self.assertEqual((plan.head, plan.middle, plan.tail), (15, 60, 15))
+
+    def test_b_frames_up_to_the_end_of_the_clip_need_no_tail(self):
+        import vice.share as share_mod
+        plan = share_mod._smart_cut_plan(self._video(self._gop(), reorder=True, at_end=True),
+                                         1.5, 9.0)
+        self.assertEqual(plan.tail, 0)
+
+    def test_b_frames_ending_on_a_keyframe_need_no_tail(self):
+        import vice.share as share_mod
+        plan = share_mod._smart_cut_plan(self._video(self._gop(), reorder=True), 1.5, 4.0)
+        self.assertEqual(plan.mid_end, 120)
+        self.assertEqual((plan.head, plan.middle, plan.tail), (15, 60, 0))
+
+    def test_the_trim_counts_from_the_clips_start_time(self):
+        """-ss counts from the file's start_time, so the plan does too."""
+        import vice.share as share_mod
+        plan = share_mod._smart_cut_plan(self._video(self._gop(), start="0.5"), 1.0, 3.5)
+        self.assertEqual((plan.first, plan.keyframe), (45, 60))
+        self.assertEqual(plan.shown, list(range(45, 120)))
+
+    def test_a_trim_inside_one_gop_has_no_plan(self):
+        import vice.share as share_mod
+        self.assertIsNone(share_mod._smart_cut_plan(self._video(self._gop()), 1.1, 1.9))
+
+    def test_an_open_gop_has_no_plan(self):
+        """A frame decoded after the keyframe but shown before it refers back
+        to frames the cut removes."""
+        import vice.share as share_mod
+        packets = self._gop()
+        at = packets.index((60, True))
+        packets.insert(at + 1, packets.pop(at - 1))      # 59 now decoded after 60
+        self.assertIsNone(share_mod._smart_cut_plan(self._video(packets), 1.5, 4.0))
+
+    def test_variable_frame_rate_is_split_by_timestamps(self):
+        import vice.share as share_mod
+        packets = [(n, n % 30 == 0) for n in range(150) if n % 3 != 1]   # gaps of 1 and 2 frames
+        plan = share_mod._smart_cut_plan(self._video(packets), 1.5, 4.0)
+        self.assertEqual(plan.first, 45)
+        self.assertEqual(plan.keyframe, 60)
+        self.assertEqual(len(plan.shown), plan.head + plan.middle)
+        self.assertTrue(all(n % 3 != 1 for n in plan.shown))
+
+    def test_the_options_it_needs_are_read_from_ffmpegs_help(self):
+        """drop came with ffmpeg 5.0, -fps_mode with 5.1."""
+        import vice.share as share_mod
+        self.addCleanup(share_mod._ffmpeg_help.cache_clear)
+        old = "  -dropamount        <int>        ...VA...B.. (from 0 to INT_MAX) (default 0)\n"
+        drop = "  -drop              <string>     ...VA...B..\n" + old
+        fps_mode = "-fps_mode[:<stream_spec>]  set framerate mode for matching video streams\n"
+        vsync = "-vsync             set video sync method globally; deprecated, use -fps_mode\n"
+        for noise, options, expected in ((old, fps_mode, False), (drop, vsync, False),
+                                         (drop, fps_mode, True)):
+            share_mod._ffmpeg_help.cache_clear()
+
+            def run(cmd, **_kwargs):
+                text = noise if cmd[-1] == "bsf=noise" else options
+                return subprocess.CompletedProcess(cmd, 0, stdout=text)
+            with mock.patch("vice.share.subprocess.run", side_effect=run):
+                self.assertEqual(share_mod._ffmpeg_can_smart_cut(), expected, (noise, options))
+
+
+@unittest.skipUnless(_smart_cut_possible(), "needs ffmpeg 5.1 or later with libx264")
+class SmartCutTrimTests(unittest.IsolatedAsyncioTestCase):
+    """Trims through the API that re-encode only up to the first keyframe."""
+
+    def setUp(self) -> None:
+        import vice.share as share_mod
+        share_mod._trim_encoder_cache.clear()
+        self.addCleanup(share_mod._trim_encoder_cache.clear)
+
+    @staticmethod
+    def _source(root: Path, name: str = "Vice_Clip_1.mp4", codec: str = "libx264",
+                bframes: int = 0) -> Path:
+        """6 s at 30 fps with pink noise, a keyframe every 2 s. The picture
+        scrolls, so neighbouring frames differ clearly."""
+        src = root / name
+        params = (["-x265-params", f"keyint=60:min-keyint=60:scenecut=0:open-gop=0:bframes={bframes}"
+                   ":log-level=error"] if codec == "libx265"
+                  else ["-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-bf", str(bframes)])
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error",
+             "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=6,scroll=h=0.02",
+             "-f", "lavfi", "-i", "anoisesrc=d=6:c=pink:r=48000:a=0.3:seed=7",
+             "-map", "0:v", "-map", "1:a", "-c:v", codec, "-preset", "veryfast", *params,
+             "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", str(src)], check=True)
+        return src
+
+    async def _trim(self, src: Path, start: float, end: float, encoders: tuple = ("libx264",),
+                    copy: bool = False) -> tuple[dict, list[list[str]]]:
+        import vice.share as share_mod
+        cfg = Config()
+        cfg.output.directory = str(src.parent)
+        server = ShareServer(cfg)
+        server._clips["Vice_Clip_1"] = src
+        commands: list[list[str]] = []
+        real_exec = asyncio.create_subprocess_exec
+
+        async def _recording_exec(*cmd, **kwargs):
+            if "ffmpeg" in cmd and ".trimming" in cmd[-1]:
+                commands.append(list(cmd))
+            return await real_exec(*cmd, **kwargs)
+
+        req = mock.MagicMock()
+        req.match_info = {"slug": "Vice_Clip_1"}
+        req.json = mock.AsyncMock(return_value={"start": start, "end": end, "copy": copy})
+        with mock.patch.object(share_mod, "_purge_slug_thumbs"), \
+             mock.patch.object(share_mod, "_purge_slug_proxies"), \
+             mock.patch.object(share_mod, "_available_encoders", return_value=set(encoders)), \
+             mock.patch.object(share_mod, "_is_nvidia", return_value=False), \
+             mock.patch("asyncio.create_subprocess_exec", new=_recording_exec), \
+             mock.patch.object(server, "_broadcast_clip", new=mock.AsyncMock()):
+            resp = await server._api_trim(req)
+        return json.loads(resp.text), commands
+
+    @staticmethod
+    def _frame_times(path: Path, ignore_edit_list: bool = False) -> list[float]:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", *(["-ignore_editlist", "1"] if ignore_edit_list else []),
+             "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+             str(path)], capture_output=True, text=True).stdout.split()
+        return sorted(float(t) for t in out)
+
+    @staticmethod
+    def _gray(path: Path, at: "float | None" = None) -> bytes:
+        return subprocess.run(
+            ["ffmpeg", "-v", "error", *(["-ss", str(at)] if at is not None else []), "-i", str(path),
+             "-frames:v", "1", "-vf", "scale=64:48,format=gray", "-f", "rawvideo", "-"],
+            capture_output=True).stdout
+
+    def _assert_exact(self, src: Path, result: Path, start: float, end: float) -> None:
+        expected = [n / 30 for n in range(180) if start <= n / 30 < end]
+        shown = self._frame_times(result)
+        self.assertEqual(len(shown), len(expected), "exactly the frames asked for")
+        # Ignoring the edit list also drops the empty edit that keeps the video
+        # in sync, so compare how many frames there are, not their times.
+        self.assertEqual(len(self._frame_times(result, ignore_edit_list=True)), len(shown),
+                         "nothing from outside the trim is left in the file")
+        for got, want in zip(shown, expected):
+            self.assertAlmostEqual(got, want - start, delta=0.002)
+        first, cut = self._gray(result), self._gray(src, start)
+        self.assertEqual(len(first), len(cut))
+        self.assertLess(sum(abs(a - b) for a, b in zip(first, cut)) / len(first), 3,
+                        "the first frame is the frame at the in-point")
+        audio = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-read_intervals", "%+#1",
+             "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(result)],
+            capture_output=True, text=True).stdout.split()
+        self.assertTrue(audio, "the audio track survived")
+        self.assertGreaterEqual(float(audio[0].strip(",")), 0.0)
+        self.assertFalse(list(src.parent.glob("*.trimming*")), "no parts are left behind")
+
+    async def test_a_trim_between_keyframes_re_encodes_only_its_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._source(Path(tmp))
+            ref = Path(tmp) / "ref.mp4"
+            shutil.copy(src, ref)
+            body, commands = await self._trim(src, 1.31, 4.7)
+            self.assertTrue(body["ok"], body)
+            reencodes = [c for c in commands if "-frames:v" in c]
+            self.assertEqual(len(reencodes), 1, "one head, no tail without B-frames")
+            # 1.31 s falls inside frame 39, so the trim starts on frame 40,
+            # 23 ms in, and the first keyframe in it is frame 60.
+            self.assertEqual(reencodes[0][reencodes[0].index("-frames:v") + 1], "20")
+            self.assertFalse(_full_reencode_ran(commands), "no full re-encode")
+            self._assert_exact(ref, src, 1.31, 4.7)
+
+    async def test_a_smart_cut_saved_as_a_copy_keeps_the_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._source(Path(tmp))
+            original = src.read_bytes()
+            ref = Path(tmp) / "ref.mp4"
+            shutil.copy(src, ref)
+            body, commands = await self._trim(src, 1.31, 4.7, copy=True)
+            self.assertTrue(body["ok"], body)
+            self.assertTrue(body["copy"])
+            self.assertFalse(_full_reencode_ran(commands), "a smart cut")
+            self.assertEqual(src.read_bytes(), original)
+            self._assert_exact(ref, Path(tmp) / f"{body['slug']}.mp4", 1.31, 4.7)
+
+    async def test_b_frames_end_exactly_on_the_out_point(self):
+        """A copy of B-frames would run two frames past the end."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._source(Path(tmp), bframes=2)
+            ref = Path(tmp) / "ref.mp4"
+            shutil.copy(src, ref)
+            body, commands = await self._trim(src, 1.3, 4.7)
+            self.assertTrue(body["ok"], body)
+            reencodes = [c for c in commands if "-frames:v" in c]
+            self.assertEqual([c[c.index("-frames:v") + 1] for c in reencodes], ["21", "21"],
+                             "the head, and the tail from the keyframe at 4 s")
+            self._assert_exact(ref, src, 1.3, 4.7)
+
+    async def test_a_keyframe_between_microseconds_is_copied_from(self):
+        """At 29.97 fps a keyframe falls between microseconds (50 frames is
+        1.668333... s), and the copy still has to start on it exactly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Vice_Clip_1.mp4"
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30000/1001:duration=6",
+                 "-f", "lavfi", "-i", "anoisesrc=d=6:c=pink:r=48000:a=0.3:seed=7",
+                 "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast",
+                 "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-bf", "0",
+                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", str(src)], check=True)
+            frames_before = len(self._frame_times(src))
+            body, commands = await self._trim(src, 1.2, 4.0)
+            self.assertTrue(body["ok"], body)
+            self.assertTrue(any("-frames:v" in c for c in commands), "a smart cut")
+            self.assertFalse(_full_reencode_ran(commands))
+            expected = sum(1 for n in range(frames_before) if 1.2 <= n * 1001 / 30000 < 4.0)
+            self.assertEqual(len(self._frame_times(src)), expected)
+
+    async def test_a_clip_with_two_video_streams_is_not_smart_cut(self):
+        """Only the first video stream would be cut, so the full path keeps both."""
+        with tempfile.TemporaryDirectory() as tmp:
+            one = self._source(Path(tmp), "one.mp4")
+            src = Path(tmp) / "Vice_Clip_1.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(one), "-map", "0:v", "-map", "0:v",
+                            "-map", "0:a", "-c", "copy", "-y", str(src)], check=True)
+            body, commands = await self._trim(src, 1.3, 4.7)
+            self.assertTrue(body["ok"], body)
+            self.assertFalse(any("-frames:v" in c for c in commands))
+
+    async def test_hevc_with_b_frames_and_a_tail_takes_the_full_re_encode(self):
+        """ffmpeg writes the middle's parameter sets in front of such a tail."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._source(Path(tmp), codec="libx265", bframes=2)
+            body, commands = await self._trim(src, 1.3, 4.7, encoders=("libx265",))
+            self.assertTrue(body["ok"], body)
+            self.assertFalse(any("-frames:v" in c for c in commands), "no smart cut")
+            self.assertTrue(_full_reencode_ran(commands), "the full re-encode ran")
+
+    async def test_an_mkv_clip_is_not_smart_cut(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = self._source(Path(tmp))
+            src = Path(tmp) / "Vice_Clip_1.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(mp4), "-map", "0", "-c", "copy",
+                            "-y", str(src)], check=True)
+            mp4.unlink()
+            body, commands = await self._trim(src, 1.3, 4.7)
+            self.assertTrue(body["ok"], body)
+            self.assertFalse(any("-frames:v" in c for c in commands))
+
+    @staticmethod
+    def _shown_from_start(path: Path) -> list:
+        """Exact frame times counted from the clip's start_time, as -ss
+        counts a trim's in- and out-points."""
+        from fractions import Fraction
+        info = json.loads(subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=time_base:packet=pts:format=start_time", "-of", "json", str(path)],
+            capture_output=True, text=True).stdout)
+        tb = Fraction(info["streams"][0]["time_base"])
+        origin = Fraction(info["format"]["start_time"])
+        return sorted(int(p["pts"]) * tb - origin for p in info["packets"])
+
+    @staticmethod
+    def _decode_errors(path: Path) -> str:
+        return subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"],
+                              capture_output=True, text=True).stderr.strip()
+
+    async def test_a_smart_cut_clip_can_be_smart_cut_again(self):
+        """The first cut leaves a clip that starts after zero and opens with a
+        part without B-frames, though its copied part still has them."""
+        from fractions import Fraction
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._source(Path(tmp), bframes=2)
+            body, commands = await self._trim(src, 1.31, 6.0)
+            self.assertTrue(body["ok"], body)
+            self.assertFalse(_full_reencode_ran(commands))
+            before = self._shown_from_start(src)
+            body, commands = await self._trim(src, 0.5, 3.4)
+            self.assertTrue(body["ok"], body)
+            reencodes = [c for c in commands if "-frames:v" in c]
+            self.assertEqual(len(reencodes), 2, "a head and a tail for the B-frames")
+            self.assertFalse(_full_reencode_ran(commands), "no full re-encode")
+            self.assertEqual(len(self._frame_times(src)),
+                             sum(1 for t in before if Fraction(1, 2) <= t < Fraction(17, 5)))
+            self.assertEqual(self._decode_errors(src), "")
+
+    async def test_a_last_frame_just_before_the_out_point_is_kept(self):
+        """A trimmed clip's start_time is kept to the microsecond, so a frame
+        can lie a fraction of one before the out-point. The plan keeps it, and
+        so must the join. Without audio, start_time is where the video starts:
+        1.3005 s puts it 504/15360 s in, kept as 0.032813."""
+        with tempfile.TemporaryDirectory() as tmp:
+            made = self._source(Path(tmp), "made.mp4")
+            src = Path(tmp) / "Vice_Clip_1.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(made), "-map", "0:v", "-c", "copy",
+                            "-y", str(src)], check=True)
+            body, commands = await self._trim(src, 1.3005, 6.0)
+            self.assertTrue(body["ok"], body)
+            before = self._shown_from_start(src)
+            for start, end in ((0.5, 3.4), (0.25, 2.9)):
+                body, commands = await self._trim(src, start, end)
+                self.assertTrue(body["ok"], body)
+                self.assertFalse(_full_reencode_ran(commands), (start, end))
+                from fractions import Fraction
+                lo, hi = (Fraction(t).limit_denominator(10**9) for t in (start, end))
+                before = [t for t in before if lo <= t < hi]
+                self.assertEqual(len(self._frame_times(src)), len(before))
+                before = self._shown_from_start(src)
+
+    async def test_a_smart_cut_hevc_clip_still_counts_as_having_b_frames(self):
+        """Its re-encoded head has none, so has_b_frames says 0; the copied
+        part's packets still show B-frames, and a tail stays excluded."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._source(Path(tmp), codec="libx265", bframes=2)
+            body, commands = await self._trim(src, 1.31, 6.0, encoders=("libx265",))
+            self.assertTrue(body["ok"], body)
+            self.assertFalse(_full_reencode_ran(commands), "the first trim needs no tail")
+            body, commands = await self._trim(src, 0.5, 3.4, encoders=("libx265",))
+            self.assertTrue(body["ok"], body)
+            self.assertFalse(any("-frames:v" in c for c in commands), "no smart cut")
+            self.assertTrue(_full_reencode_ran(commands))
+            self.assertEqual(self._decode_errors(src), "")
+
+    async def test_a_clip_that_starts_late_is_smart_cut(self):
+        """The trim counts from the clip's start_time, here 100 s in, and the
+        packet listing has to look there too."""
+        with tempfile.TemporaryDirectory() as tmp:
+            made = self._source(Path(tmp), "made.mp4")
+            src = Path(tmp) / "Vice_Clip_1.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(made), "-map", "0", "-c", "copy",
+                            "-output_ts_offset", "100", "-y", str(src)], check=True)
+            origin = float(subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0",
+                 str(src)], capture_output=True, text=True).stdout)
+            self.assertGreater(origin, 99)
+            ref = Path(tmp) / "ref.mp4"
+            shutil.copy(src, ref)
+            body, commands = await self._trim(src, 1.31, 4.7)
+            self.assertTrue(body["ok"], body)
+            self.assertTrue(any("-frames:v" in c for c in commands), "a smart cut")
+            self.assertFalse(_full_reencode_ran(commands), "no full re-encode")
+            self.assertEqual(len(self._frame_times(src)),
+                             sum(1 for t in self._frame_times(ref) if 1.31 <= t - origin < 4.7))
+            self.assertEqual(self._decode_errors(src), "")
+
+    async def test_clips_with_other_timescales_are_smart_cut(self):
+        """The parts keep the clip's timescale, which the join needs, and the
+        encoder works in it too, so frames between ticks of 1/30 s keep their
+        times. Under 1/1000 s the lead cannot be placed closely enough."""
+        for timescale, smart in ((90000, True), (12800, True), (1000, True), (600, False)):
+            with self.subTest(timescale=timescale), tempfile.TemporaryDirectory() as tmp:
+                made = self._source(Path(tmp), "made.mp4")
+                src = Path(tmp) / "Vice_Clip_1.mp4"
+                subprocess.run(["ffmpeg", "-v", "error", "-i", str(made), "-map", "0", "-c", "copy",
+                                "-video_track_timescale", str(timescale), "-y", str(src)],
+                               check=True)
+                ref = Path(tmp) / "ref.mp4"
+                shutil.copy(src, ref)
+                body, commands = await self._trim(src, 1.31, 4.7)
+                self.assertTrue(body["ok"], body)
+                self.assertEqual(any("-frames:v" in c for c in commands), smart, "a smart cut")
+                self.assertEqual(_full_reencode_ran(commands), not smart)
+                if smart:
+                    self._assert_exact(ref, src, 1.31, 4.7)
+
+    async def test_bursts_with_still_stretches_between_are_smart_cut(self):
+        """gpu-screen-recorder's -fm content writes frames only while the
+        screen changes: bursts at 60 fps, nothing while it is still. Such a
+        clip can read as 240 fps nominally and 24 on average, and ffmpeg then
+        times decoded frames in 1/24 s, where two frames of a burst share a
+        tick. The join check decodes in the clip's own time base instead."""
+        from fractions import Fraction
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Vice_Clip_1.mp4"
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=60:duration=8,scroll=h=0.02",
+                 "-f", "lavfi", "-i", "anoisesrc=d=8:c=pink:r=48000:a=0.3:seed=7",
+                 "-map", "0:v", "-map", "1:a",
+                 "-vf", "select='lt(mod(t\\,2)\\,0.8)',settb=1/240,"
+                        "setpts='round(T*60)*4+eq(mod(N\\,7)\\,3)'",
+                 "-fps_mode", "passthrough", "-enc_time_base:v", "1:240",
+                 "-c:v", "libx264", "-preset", "veryfast", "-g", "30", "-keyint_min", "30",
+                 "-sc_threshold", "0", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                 "-video_track_timescale", "15360", "-y", str(src)], check=True)
+            before = self._shown_from_start(src)
+            body, commands = await self._trim(src, 0.31, 6.9)
+            self.assertTrue(body["ok"], body)
+            self.assertTrue(any("-frames:v" in c for c in commands), "a smart cut")
+            self.assertFalse(_full_reencode_ran(commands), "no full re-encode")
+            self.assertEqual(len(self._frame_times(src)),
+                             sum(1 for t in before if Fraction(31, 100) <= t < Fraction(69, 10)))
+
+    async def test_a_copied_part_whose_length_does_not_end_in_nine_decimals_is_cut_exactly(self):
+        """At 60 fps a 100-frame GOP is 1.666... s; rounded up to nine
+        decimals, a cutoff there would keep the keyframe that follows."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Vice_Clip_1.mp4"
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=60:duration=6,scroll=h=0.02",
+                 "-f", "lavfi", "-i", "anoisesrc=d=6:c=pink:r=48000:a=0.3:seed=7",
+                 "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast",
+                 "-g", "100", "-keyint_min", "100", "-sc_threshold", "0", "-bf", "2",
+                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", str(src)], check=True)
+            body, commands = await self._trim(src, 1.0, 4.0)
+            self.assertTrue(body["ok"], body)
+            self.assertEqual(len([c for c in commands if "-frames:v" in c]), 2)
+            self.assertFalse(_full_reencode_ran(commands), "no full re-encode")
+            self.assertEqual(len(self._frame_times(src)), 180)
+
+    async def test_a_smart_cut_leaves_the_full_re_encodes_encoder_order_alone(self):
+        """It skips VAAPI, so the software encoder it used must not move ahead
+        of VAAPI for the full re-encodes."""
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._source(Path(tmp))
+            body, commands = await self._trim(src, 1.31, 4.7, encoders=("h264_vaapi", "libx264"))
+            self.assertTrue(body["ok"], body)
+            self.assertFalse(_full_reencode_ran(commands))
+            self.assertEqual(share_mod._trim_encoder_cache["h264"][0], "h264_vaapi")
+
+    async def test_the_join_check_tells_the_right_frames_from_their_neighbours(self):
+        import vice.share as share_mod
+        from fractions import Fraction
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._source(Path(tmp))
+            ref = Path(tmp) / "ref.mp4"
+            shutil.copy(src, ref)
+            body, _ = await self._trim(src, 1.31, 4.7)
+            self.assertTrue(body["ok"], body)
+            video = await share_mod._video_packets(ref, 1.31, 4.7)
+            plan = share_mod._smart_cut_plan(video, 1.31, 4.7)
+            lead = plan.first * video.time_base - Fraction(131, 100)
+            self.assertTrue(await share_mod._smart_cut_joins_match(
+                src, ref, plan, video.time_base, lead))
+            for off_by_one in (lead - Fraction(1, 30), lead + Fraction(1, 30)):
+                self.assertFalse(await share_mod._smart_cut_joins_match(
+                    src, ref, plan, video.time_base, off_by_one))
+
+    async def test_a_join_that_does_not_match_falls_back(self):
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._source(Path(tmp))
+            with mock.patch.object(share_mod, "_smart_cut_joins_match",
+                                   new=mock.AsyncMock(return_value=False)):
+                body, commands = await self._trim(src, 1.3, 4.7)
+            self.assertTrue(body["ok"], body)
+            self.assertTrue(_full_reencode_ran(commands), "the full re-encode ran")
+            self.assertFalse(list(Path(tmp).glob("*.trimming-*")))
+
+
 @unittest.skipUnless(ShareServer is not None, "aiohttp is not installed")
 class TrimOverlapTests(unittest.IsolatedAsyncioTestCase):
     """#281: a second trim started while the first was still running wrote the
@@ -1689,6 +2190,7 @@ class TrimEncoderTests(unittest.IsolatedAsyncioTestCase):
             req.match_info = {"slug": "Vice_Clip_1"}
             req.json = mock.AsyncMock(return_value={"start": 2.0133, "end": 9.0})
             with mock.patch.object(share_mod, "_purge_slug_thumbs"), \
+                 _full_reencode_only(), \
                  mock.patch.object(share_mod, "_purge_slug_proxies"), \
                  mock.patch.object(share_mod, "_available_encoders", return_value={"libx264"}), \
                  mock.patch.object(share_mod, "_is_nvidia", return_value=False), \
@@ -1776,6 +2278,7 @@ class TrimEncoderTests(unittest.IsolatedAsyncioTestCase):
             req.json = mock.AsyncMock(return_value={"start": 2.0, "end": 4.0})
             # Software only, so the assertion does not depend on the machine.
             with mock.patch.object(share_mod, "_purge_slug_thumbs"), \
+                 _full_reencode_only(), \
                  mock.patch.object(share_mod, "_purge_slug_proxies"), \
                  mock.patch.object(share_mod, "_available_encoders",
                                    return_value={"libx265", "libx264"}), \

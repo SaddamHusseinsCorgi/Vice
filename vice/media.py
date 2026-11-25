@@ -23,6 +23,8 @@ log = logging.getLogger("vice.media")
 TEMP_FILE_GLOBS = ("*.trim.mp4", "*.wm.mp4", "*.fix.mp4", "*.trimming.mp4",
                    "*.trim.mkv", "*.wm.mkv", "*.fix.mkv", "*.trimming.mkv",
                    "*.export.mp4",
+                   # The parts of a smart-cut trim (head, middle, tail, list).
+                   "*.trimming-*.mp4", "*.trimming-*.txt",
                    # Left behind when an image annotation is interrupted
                    # between writing the new picture and moving it into place.
                    "*.annotating.png", "*.annotating.jpg", "*.annotating.jpeg")

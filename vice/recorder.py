@@ -1985,7 +1985,7 @@ def _gsr_replay_candidates(current: set[str], baseline: set[str]) -> set[str]:
         name
         for name in current - baseline
         if not name.startswith(("Vice_Clip_", "Vice_Session_"))
-        and not any(t in name for t in (".trim.", ".trimming.", ".wm.", ".fix."))
+        and not any(t in name for t in (".trim.", ".trimming.", ".trimming-", ".wm.", ".fix."))
     }
 
 

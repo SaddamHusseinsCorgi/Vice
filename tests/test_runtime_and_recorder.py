@@ -1167,6 +1167,7 @@ class RecorderStabilizationTests(unittest.IsolatedAsyncioTestCase):
             "Vice_Session_2.mkv",
             "Vice_Clip_3.trim.mp4",
             "epic-headshot.trimming.mp4",
+            "epic-headshot.trimming-head.mp4",
             "Vice_Clip_2.wm.mp4",
             "old-clip.fix.mkv",
             "already-there.mp4",
