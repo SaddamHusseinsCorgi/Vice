@@ -1087,6 +1087,31 @@ class DiscordCopyTests(unittest.IsolatedAsyncioTestCase):
                              ["Vice_Clip_8_123_456.mp4"])
 
 
+def _ffmpeg_drops_packets() -> bool:
+    """Whether this ffmpeg's noise filter has the drop option (5.0 and later),
+    which an MP4 copy trim uses to leave out the audio from before the in-point."""
+    if ShareServer is None or not shutil.which("ffmpeg"):
+        return False
+    import vice.share as share_mod
+    return share_mod._ffmpeg_drops_packets()
+
+
+def _refusing_copies(commands: "list[list[str]] | None" = None):
+    """Patch process spawning so a trim's stream copy fails and the re-encode
+    runs, whatever the cut. Records every trim command in *commands*."""
+    real_exec = asyncio.create_subprocess_exec
+
+    async def _exec(*cmd, **kwargs):
+        if "ffmpeg" in cmd and ".trimming." in cmd[-1]:
+            if commands is not None:
+                commands.append(list(cmd))
+            if "-c:v" not in cmd:
+                return await real_exec("sh", "-c", "echo copy refused >&2; exit 1", **kwargs)
+        return await real_exec(*cmd, **kwargs)
+
+    return mock.patch("asyncio.create_subprocess_exec", new=_exec)
+
+
 @unittest.skipUnless(ShareServer is not None, "aiohttp is not installed")
 class TrimKeyframeTests(unittest.IsolatedAsyncioTestCase):
     """Regression tests for #172. A stream copy that starts between keyframes
@@ -1113,12 +1138,18 @@ class TrimKeyframeTests(unittest.IsolatedAsyncioTestCase):
         ).stdout.strip()
         return float(out) if out else 0.0
 
-    def _long_gop_source(self, root: Path) -> Path:
+    def _long_gop_source(self, root: Path, audio: bool = False, bframes: int = 0) -> Path:
+        """Keyframes only at 0 and 5 s. With *audio*, an AAC track, whose
+        encoder delay makes the start of a copy reach before zero as well.
+        *bframes* B-frames between references (ultrafast has none)."""
         src = root / "Vice_Clip_1.mp4"
+        sound = (["-f", "lavfi", "-i", "anoisesrc=d=6:c=pink:r=48000:a=0.3:seed=7",
+                  "-map", "0:v", "-map", "1:a", "-c:a", "aac"] if audio else [])
         subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error",
              "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=60:duration=6",
-             "-c:v", "libx264", "-preset", "ultrafast",
+             *sound,
+             "-c:v", "libx264", "-preset", "ultrafast", "-bf", str(bframes),
              "-g", str(self.KEYFRAME_EVERY), "-keyint_min", str(self.KEYFRAME_EVERY),
              "-sc_threshold", "0", "-pix_fmt", "yuv420p",
              "-movflags", "+faststart", "-y", str(src)], check=True,
@@ -1132,16 +1163,22 @@ class TrimKeyframeTests(unittest.IsolatedAsyncioTestCase):
             root = Path(tmp)
             src = self._long_gop_source(root)
             cut = root / "cut.mp4"
+            # -ss after -i drops every packet before the cut, keyframe and all,
+            # and -copyinkf keeps the frames that follow anyway.
             subprocess.run(
                 ["ffmpeg", "-hide_banner", "-loglevel", "error",
-                 "-ss", "2.0", "-i", str(src), "-t", "1.0",
-                 "-c", "copy", "-y", str(cut)], check=True,
+                 "-i", str(src), "-ss", "2.0", "-t", "1.0",
+                 "-c", "copy", "-copyinkf", "-y", str(cut)], check=True,
             )
             # Assert the probe answered before trusting its verdict: an
             # unanswerable probe is "" too, and a bare assertNotEqual on that
             # fails with nothing to read.
-            self.assertIsNotNone(await share_mod._first_video_packet(cut),
-                                 "the packet probe has to answer at all")
+            packet = await share_mod._first_video_packet(cut)
+            self.assertIsNotNone(packet, "the packet probe has to answer at all")
+            if "K" in packet[1]:
+                # ffmpeg 4.4 writes this file without a keyframe table, so every
+                # packet reads as a keyframe and the fixture is not what it says.
+                self.skipTest("this ffmpeg marks every packet of the fixture a keyframe")
             problem = await share_mod._trim_result_problem(cut)
             self.assertNotEqual(problem, "", f"{cut.name} should have been rejected")
 
@@ -1154,11 +1191,11 @@ class TrimKeyframeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(problem, "", f"an untouched recording is not a problem: {problem}")
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
-    async def test_a_healthy_copy_on_an_edit_list_is_rejected(self) -> None:
-        """The check this replaced asked ffprobe for the frame at timestamp
-        zero. A stream copy expresses its in-point with a leading edit list and
-        timestamps below zero, so ffprobe answered with nothing and every trim
-        re-encoded, which is how H.265 clips came back as H.264."""
+    async def test_a_copy_on_an_edit_list_is_kept(self) -> None:
+        """A stream copy expresses its in-point with a leading edit list over
+        the keyframe before it. Without B-frames, QtWebEngine back to 6.4 and
+        GStreamer start it on the frame at the in-point, so the video is no
+        reason to re-encode."""
         import vice.share as share_mod
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1172,12 +1209,227 @@ class TrimKeyframeTests(unittest.IsolatedAsyncioTestCase):
             packet = await share_mod._first_video_packet(cut)
             self.assertIsNotNone(packet, "the packet probe has to answer at all")
             pts, flags = packet
-            if pts < 0:
-                self.assertIn("K", flags, "ffmpeg kept the leading keyframe")
-                self.assertEqual(
-                    await share_mod._trim_result_problem(cut),
-                    "starts on an edit list before zero",
-                )
+            self.assertLess(pts, 0, "ffmpeg expressed the in-point with an edit list")
+            self.assertIn("K", flags, "ffmpeg kept the leading keyframe")
+            self.assertEqual(await share_mod._trim_result_problem(cut), "")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_a_copy_on_an_edit_list_over_b_frames_is_rejected(self) -> None:
+        """QtWebEngine 6.4 shows the second frame after the keyframe, from
+        before the in-point, while such a clip sits at its start."""
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._long_gop_source(root, bframes=2)
+            cut = root / "cut.mp4"
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                 "-ss", "2.0", "-i", str(src), "-t", "1.0",
+                 "-c", "copy", "-y", str(cut)], check=True,
+            )
+            self.assertTrue(await share_mod._video_reorders_frames(cut))
+            self.assertEqual(await share_mod._trim_result_problem(cut),
+                             "starts on an edit list over B-frames")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_a_copy_with_audio_from_before_its_start_is_rejected(self) -> None:
+        """The copied audio reaches back to the keyframe too. Chromium before
+        about 107 refuses that with "unfixable negative timestamp" (#246)."""
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._long_gop_source(root, audio=True)
+            cut = root / "cut.mp4"
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                 "-ss", "2.3", "-i", str(src), "-t", "1.0",
+                 "-map", "0", "-c", "copy", "-y", str(cut)], check=True,
+            )
+            self.assertTrue(await share_mod._audio_lead_in(cut))
+            self.assertEqual(await share_mod._trim_result_problem(cut),
+                             "has audio from before its start")
+
+    @unittest.skipUnless(_ffmpeg_drops_packets() and shutil.which("ffprobe"),
+                         "needs ffmpeg 5.0 or later")
+    async def test_audio_from_before_the_start_on_a_later_track_is_found(self) -> None:
+        """Recordings carry several tracks, and each is probed: here the first
+        is clean and only the second reaches back before zero."""
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._long_gop_source(root, audio=True)
+            clean, lead_in, both = root / "clean.mp4", root / "lead_in.mp4", root / "both.mp4"
+            cut = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", "2.3", "-i", str(src),
+                   "-t", "1.0", "-map", "0", "-c", "copy"]
+            subprocess.run([*cut, "-bsf:a", "noise=drop=lt(pts\\,0)", "-y", str(clean)], check=True)
+            subprocess.run([*cut, "-y", str(lead_in)], check=True)
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(clean),
+                            "-i", str(lead_in), "-map", "0:v", "-map", "0:a", "-map", "1:a",
+                            "-c", "copy", "-y", str(both)], check=True)
+            self.assertFalse(await share_mod._audio_lead_in(clean))
+            self.assertTrue(await share_mod._audio_lead_in(both))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_an_upper_case_mp4_is_checked_for_audio_lead_in(self) -> None:
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._long_gop_source(root, audio=True)
+            cut = root / "CUT.MP4"
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", "2.3", "-i", str(src),
+                 "-t", "1.0", "-map", "0", "-c", "copy", "-f", "mp4", "-y", str(cut)], check=True,
+            )
+            self.assertEqual(await share_mod._trim_result_problem(cut),
+                             "has audio from before its start")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_without_the_drop_option_a_copy_runs_as_it_always_has(self) -> None:
+        """ffmpeg 4.4: the copy keeps its audio lead-in, so a cut between
+        keyframes is refused and re-encodes, and nothing fails on an option."""
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._long_gop_source(Path(tmp), audio=True)
+            with mock.patch.object(share_mod, "_ffmpeg_drops_packets", return_value=False), \
+                 mock.patch.object(share_mod, "_trim_encoder_candidates", return_value=["libx264"]):
+                body, trims = await self._trim_and_record(src)
+            self.assertTrue(body["ok"], body)
+            self.assertNotIn("-bsf:a", trims[0])
+            self.assertEqual(len(trims), 2, "the copy was refused for its audio and re-encoded")
+
+    def test_the_drop_option_is_read_from_ffmpegs_help(self) -> None:
+        import vice.share as share_mod
+        self.addCleanup(share_mod._noise_filter_help.cache_clear)
+        old = "  -dropamount        <int>        ...VA...B.. (from 0 to INT_MAX) (default 0)\n"
+        new = "  -drop              <string>     ...VA...B..\n" + old
+        for help_text, expected in ((old, False), (new, True)):
+            share_mod._noise_filter_help.cache_clear()
+            done = subprocess.CompletedProcess([], 0, stdout="noise AVOptions:\n" + help_text)
+            with mock.patch("vice.share.subprocess.run", return_value=done):
+                self.assertEqual(share_mod._ffmpeg_drops_packets(), expected, help_text)
+
+    def test_an_unanswered_drop_probe_is_asked_again(self) -> None:
+        """A probe that timed out once under load must not turn copies off
+        until Vice restarts."""
+        import vice.share as share_mod
+        share_mod._noise_filter_help.cache_clear()
+        self.addCleanup(share_mod._noise_filter_help.cache_clear)
+        answers = [subprocess.TimeoutExpired("ffmpeg", 5.0),
+                   subprocess.CompletedProcess([], 0, stdout="  -drop    <string>\n")]
+        with mock.patch("vice.share.subprocess.run", side_effect=answers):
+            self.assertFalse(share_mod._ffmpeg_drops_packets())
+            self.assertTrue(share_mod._ffmpeg_drops_packets())
+
+    async def _trim_and_record(self, src: Path) -> tuple[dict, list[list[str]]]:
+        """Trim 2.3-4.3 s of *src* through the API; the response and every
+        ffmpeg trim command it ran."""
+        import vice.share as share_mod
+        cfg = Config()
+        cfg.output.directory = str(src.parent)
+        server = ShareServer(cfg)
+        server._clips["Vice_Clip_1"] = src
+        trims: list[list[str]] = []
+        real_exec = asyncio.create_subprocess_exec
+
+        async def _recording_exec(*cmd, **kwargs):
+            if "ffmpeg" in cmd and ".trimming." in cmd[-1]:
+                trims.append(list(cmd))
+            return await real_exec(*cmd, **kwargs)
+
+        req = mock.MagicMock()
+        req.match_info = {"slug": "Vice_Clip_1"}
+        req.json = mock.AsyncMock(return_value={"start": 2.3, "end": 4.3})
+        with mock.patch.object(share_mod, "_purge_slug_thumbs"), \
+             mock.patch.object(share_mod, "_purge_slug_proxies"), \
+             mock.patch("asyncio.create_subprocess_exec", new=_recording_exec), \
+             mock.patch.object(server, "_broadcast_clip", new=mock.AsyncMock()):
+            resp = await server._api_trim(req)
+        return json.loads(resp.text), trims
+
+    @unittest.skipUnless(_ffmpeg_drops_packets() and shutil.which("ffprobe"),
+                         "needs ffmpeg 5.0 or later")
+    async def test_an_mp4_trim_between_keyframes_stays_a_copy(self) -> None:
+        """One stream copy, no re-encode: the video starts on the frame at the
+        in-point and no audio reaches back before it."""
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._long_gop_source(root, audio=True)
+            expected = subprocess.run(
+                ["ffmpeg", "-v", "error", "-ss", "2.3", "-i", str(src), "-frames:v", "1",
+                 "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True).stdout
+
+            body, trims = await self._trim_and_record(src)
+
+            self.assertTrue(body["ok"], body)
+            self.assertEqual(len(trims), 1, "the copy was kept, nothing re-encoded")
+            self.assertIn("-bsf:a", trims[0])
+            self.assertFalse(await share_mod._audio_lead_in(src))
+            self.assertAlmostEqual(self._duration(src), 2.0, delta=0.1)
+            first = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(src), "-frames:v", "1",
+                 "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True).stdout
+            self.assertEqual(len(first), len(expected))
+            diff = sum(abs(a - b) for a, b in zip(first, expected)) / len(first)
+            self.assertLess(diff, 2, "the first frame shown is the frame at the in-point")
+            audio = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a:0", "-read_intervals", "%+#1",
+                 "-show_entries", "packet=pts_time", "-of", "default=noprint_wrappers=1:nokey=1",
+                 str(src)], capture_output=True, text=True).stdout.split()
+            self.assertTrue(audio, "the audio track survived")
+            self.assertGreaterEqual(float(audio[0]), 0.0)
+
+    @unittest.skipUnless(_ffmpeg_drops_packets() and shutil.which("ffprobe"),
+                         "needs ffmpeg 5.0 or later")
+    async def test_an_mp4_trim_over_b_frames_re_encodes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._long_gop_source(Path(tmp), audio=True, bframes=2)
+            import vice.share as share_mod
+            with mock.patch.object(share_mod, "_trim_encoder_candidates", return_value=["libx264"]):
+                body, trims = await self._trim_and_record(src)
+            self.assertTrue(body["ok"], body)
+            self.assertEqual(len(trims), 2, "the copy was refused for its B-frames")
+            self.assertIn("libx264", trims[1])
+
+    @unittest.skipUnless(_ffmpeg_drops_packets() and shutil.which("ffprobe"),
+                         "needs ffmpeg 5.0 or later")
+    async def test_an_upper_case_mp4_is_an_mp4(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mp4 = self._long_gop_source(root, audio=True)
+            src = mp4.rename(root / "Vice_Clip_1.MP4")
+
+            body, trims = await self._trim_and_record(src)
+
+            self.assertTrue(body["ok"], body)
+            self.assertEqual(len(trims), 1, "the copy was kept, nothing re-encoded")
+            self.assertIn("-bsf:a", trims[0])
+            self.assertIn("-movflags", trims[0])
+            # Lower case, so startup cleanup knows the temporary file.
+            self.assertTrue(trims[0][-1].endswith(".trimming.mp4"), trims[0][-1])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_an_mkv_copy_keeps_its_audio(self) -> None:
+        """Matroska has no edit lists: the copy starts on the keyframe, so
+        dropping the audio before the in-point would only silence it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mp4 = self._long_gop_source(root, audio=True)
+            src = root / "Vice_Clip_1.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(mp4), "-map", "0", "-c", "copy",
+                            "-y", str(src)], check=True)
+            mp4.unlink()
+
+            body, trims = await self._trim_and_record(src)
+
+            self.assertTrue(body["ok"], body)
+            self.assertEqual(len(trims), 1, "an MKV copy is kept as it always was")
+            self.assertNotIn("-bsf:a", trims[0])
+            audio = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                 "packet=pts_time", "-of", "csv=p=0", str(src)],
+                capture_output=True, text=True).stdout.split()
+            self.assertTrue(audio, "the audio track survived")
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
     async def test_an_unplayable_result_leaves_the_original_alone(self) -> None:
@@ -1226,13 +1478,16 @@ class TrimKeyframeTests(unittest.IsolatedAsyncioTestCase):
             req = mock.MagicMock()
             req.match_info = {"slug": "Vice_Clip_1"}
             req.json = mock.AsyncMock(return_value={"start": 2.0, "end": 4.0})
+            commands: list[list[str]] = []
             with mock.patch.object(share_mod, "_purge_slug_thumbs"), \
                  mock.patch.object(share_mod, "_purge_slug_proxies"), \
+                 _refusing_copies(commands), \
                  mock.patch.object(server, "_broadcast_clip", new=mock.AsyncMock()):
                 resp = await server._api_trim(req)
 
             self.assertTrue(json.loads(resp.text)["ok"])
             # Exact length the user asked for, and something to decode from.
+            self.assertTrue(any("-c:v" in cmd for cmd in commands), "the re-encode ran")
             self.assertAlmostEqual(self._duration(src), 2.0, delta=0.2)
             self.assertGreaterEqual(self._keyframe_count(src), 1)
 
@@ -1688,13 +1943,16 @@ class TrimEncoderTests(unittest.IsolatedAsyncioTestCase):
             req = mock.MagicMock()
             req.match_info = {"slug": "Vice_Clip_1"}
             req.json = mock.AsyncMock(return_value={"start": 2.0133, "end": 9.0})
+            commands: list[list[str]] = []
             with mock.patch.object(share_mod, "_purge_slug_thumbs"), \
                  mock.patch.object(share_mod, "_purge_slug_proxies"), \
                  mock.patch.object(share_mod, "_available_encoders", return_value={"libx264"}), \
                  mock.patch.object(share_mod, "_is_nvidia", return_value=False), \
+                 _refusing_copies(commands), \
                  mock.patch.object(server, "_broadcast_clip", new=mock.AsyncMock()):
                 resp = await server._api_trim(req)
             self.assertTrue(json.loads(resp.text)["ok"], resp.text)
+            self.assertTrue(any("libx264" in cmd for cmd in commands), "the re-encode ran")
 
             first_audio = subprocess.run(
                 ["ffprobe", "-v", "error", "-select_streams", "a:0",
@@ -1774,16 +2032,19 @@ class TrimEncoderTests(unittest.IsolatedAsyncioTestCase):
             req = mock.MagicMock()
             req.match_info = {"slug": "Vice_Clip_1"}
             req.json = mock.AsyncMock(return_value={"start": 2.0, "end": 4.0})
+            commands: list[list[str]] = []
             # Software only, so the assertion does not depend on the machine.
             with mock.patch.object(share_mod, "_purge_slug_thumbs"), \
                  mock.patch.object(share_mod, "_purge_slug_proxies"), \
                  mock.patch.object(share_mod, "_available_encoders",
                                    return_value={"libx265", "libx264"}), \
                  mock.patch.object(share_mod, "_is_nvidia", return_value=False), \
+                 _refusing_copies(commands), \
                  mock.patch.object(server, "_broadcast_clip", new=mock.AsyncMock()):
                 resp = await server._api_trim(req)
 
             self.assertTrue(json.loads(resp.text)["ok"], resp.text)
+            self.assertTrue(any("libx265" in cmd for cmd in commands), "the re-encode ran")
             codec = subprocess.run(
                 ["ffprobe", "-v", "error", "-select_streams", "v:0",
                  "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(src)],

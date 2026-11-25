@@ -140,6 +140,18 @@ class MediaProbeLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_packet_cancel_reaps_child(self):
         await self._interrupted_probe(share._first_video_packet, cancel=True)
 
+    async def test_audio_lead_in_timeout_reaps_child(self):
+        await self._interrupted_probe(share._audio_lead_in, cancel=False)
+
+    async def test_audio_lead_in_cancel_reaps_child(self):
+        await self._interrupted_probe(share._audio_lead_in, cancel=True)
+
+    async def test_b_frame_probe_timeout_reaps_child(self):
+        await self._interrupted_probe(share._video_reorders_frames, cancel=False)
+
+    async def test_b_frame_probe_cancel_reaps_child(self):
+        await self._interrupted_probe(share._video_reorders_frames, cancel=True)
+
     async def test_decode_timeout_reaps_child(self):
         await self._interrupted_probe(share._decode_complaint, cancel=False)
 

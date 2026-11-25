@@ -33,6 +33,7 @@ import subprocess
 import tempfile
 from dataclasses import asdict
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Coroutine, Iterable, Optional
 from urllib.parse import quote, urlsplit
@@ -647,6 +648,89 @@ async def _first_video_packet(path: Path) -> Optional[tuple[float, str]]:
         return None
 
 
+@lru_cache(maxsize=1)
+def _noise_filter_help() -> str:
+    """ffmpeg's help for the noise bitstream filter. Raises when ffmpeg cannot
+    be asked, which lru_cache does not keep, so a timeout under load is asked
+    again on the next trim."""
+    return subprocess.run(
+        ["ffmpeg", "-hide_banner", "-h", "bsf=noise"], stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, timeout=5.0, check=True,
+    ).stdout
+
+
+def _ffmpeg_drops_packets() -> bool:
+    """Whether ffmpeg's noise bitstream filter has its drop option, which an
+    MP4 copy trim uses to leave out the audio from before the in-point. It
+    came with ffmpeg 5.0; 4.4 (Ubuntu 22.04) has only dropamount. Without it
+    a copy runs as it always has, and _trim_result_problem decides.
+    """
+    try:
+        help_text = _noise_filter_help()
+    except Exception as exc:
+        log.debug("ffmpeg -h bsf=noise failed: %s", exc)
+        return False
+    return any(line.split()[:1] == ["-drop"] for line in help_text.splitlines())
+
+
+async def _ffprobe_lines(path: Path, *args: str) -> list[str]:
+    """ffprobe's answer for *args*, one value per item, or [] when it cannot
+    say. Not csv: ffprobe 6 and 7 end a packet that carries side data (the
+    skip samples of a lead-in, exactly) with a stray comma."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", *args,
+            "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await communicate_with_timeout(proc, timeout=60)
+    except (asyncio.TimeoutError, OSError) as exc:
+        log.debug("ffprobe %s of %s failed: %s", " ".join(args), path.name, exc)
+        return []
+    if proc.returncode != 0:
+        return []
+    return (out or b"").decode(errors="replace").split()
+
+
+async def _audio_lead_in(path: Path) -> bool:
+    """Whether any audio track of *path* starts before zero.
+
+    A stream copy keeps the audio packets from the keyframe before the cut,
+    marked for discard under a leading edit list. Chromium before about 107
+    refuses those with "unfixable negative timestamp" (#246), which is the
+    QtWebEngine 6.4 that Ubuntu 24.04 and Pop!_OS ship. A probe that cannot
+    answer reads as no lead-in.
+    """
+    tracks = await _ffprobe_lines(path, "-select_streams", "a", "-show_entries", "stream=index")
+    for n in range(len(tracks)):
+        first = await _ffprobe_lines(path, "-select_streams", f"a:{n}", "-read_intervals",
+                                     "%+#1", "-show_entries", "packet=pts_time")
+        try:
+            if first and float(first[0]) < 0:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+async def _video_reorders_frames(path: Path) -> bool:
+    """Whether the video of *path* has B-frames, decoded out of display order.
+
+    Over a leading edit list, QtWebEngine 6.4 (Chromium 102) then shows the
+    second frame after the keyframe, from before the in-point, whenever the
+    clip sits at its start, paused on opening or after a seek back to zero;
+    it only catches up once playing. Chromium 122 and later show the
+    in-point. A probe that cannot answer reads as no B-frames.
+    """
+    delay = await _ffprobe_lines(path, "-select_streams", "v:0", "-show_entries",
+                                 "stream=has_b_frames")
+    try:
+        return bool(delay) and int(delay[0]) > 0
+    except ValueError:
+        return False
+
+
 async def _decode_complaint(path: Path) -> Optional[str]:
     """What a decoder says when asked for a picture from the start of *path*,
     or None when it produces one without complaining. ffmpeg reports a missing
@@ -705,13 +789,18 @@ async def _trim_result_problem(path: Path) -> str:
     """Why the trimmed *path* would not play in the app window, or "" when it
     will.
 
-    A trimmed clip has to start the way an untrimmed one does, and two shapes
-    get past every other check. A stream copy that begins between keyframes
-    leaves a track whose frames refer back to a picture the file does not
-    contain. A copy that begins on a leading edit list only plays where the
-    player honours edit lists. Both probe fine, both play in mpv and VLC, and
-    both are a black frame with the duration filled in and no error at all in
+    A trimmed clip has to start the way an untrimmed one does. A stream copy
+    that begins between keyframes leaves a track whose frames refer back to a
+    picture the file does not contain: it probes fine, plays in mpv and VLC,
+    and is a black frame with the duration filled in and no error at all in
     the app window (#172).
+
+    A copy that begins on a keyframe under a leading edit list is fine for
+    video without B-frames: QtWebEngine back to 6.4 and GStreamer start it on
+    the frame at the in-point. With B-frames QtWebEngine 6.4 shows a frame
+    from before it (_video_reorders_frames), so those are refused. Audio
+    before zero is refused too (_audio_lead_in), so an MP4 copy drops those
+    packets (_trim_clip).
 
     An unanswerable probe returns "", because keeping the copy is better than
     re-encoding on a guess.
@@ -722,8 +811,10 @@ async def _trim_result_problem(path: Path) -> str:
     pts, flags = packet
     if "K" not in flags:
         return "starts between keyframes"
-    if pts < 0:
-        return "starts on an edit list before zero"
+    if pts < 0 and await _video_reorders_frames(path):
+        return "starts on an edit list over B-frames"
+    if path.suffix.lower() == ".mp4" and await _audio_lead_in(path):
+        return "has audio from before its start"
     complaint = await _decode_complaint(path)
     if complaint:
         return f"cannot decode its first frame ({complaint})"
@@ -2106,14 +2197,26 @@ class ShareServer:
             return web.json_response({"ok": False, "error": "end must be after start"})
 
         ext = path.suffix.lstrip(".") or "mp4"
-        tmp = path.with_suffix(f".trimming.{ext}")
-        faststart = ["-movflags", "+faststart"] if ext == "mp4" else []
+        is_mp4 = ext.lower() == "mp4"
+        # Lower case, so startup cleanup (TEMP_FILE_GLOBS) knows a leftover.
+        tmp = path.with_suffix(f".trimming.{ext.lower()}")
+        faststart = ["-movflags", "+faststart"] if is_mp4 else []
+        drop_lead_in_audio = is_mp4 and await asyncio.to_thread(_ffmpeg_drops_packets)
         source_codec = (await self._get_meta(slug, path)).get("vcodec", "")
 
         def _trim_cmd(encoder: Optional[str], bitrate: Optional[int] = None) -> list[str]:
             """Stream copy when *encoder* is None, otherwise re-encode the video
             with it. Audio is copied either way, so every recorded track
             survives at its original quality.
+
+            A copy has to start on the keyframe before the in-point, so it
+            keeps the video's lead-in under an edit list, and the output-side
+            -ss 0 a re-encode uses (below) would cut that too. In an MP4 the
+            noise filter drops only the audio packets before zero instead; the
+            edit list keeps the rest in sync. Matroska has no edit lists, so
+            there the copy starts on the keyframe and dropping audio would only
+            silence it. An ffmpeg without the drop option (before 5.0) copies as
+            it always has.
 
             A re-encode starts the video exactly on the in-point, but copied
             audio still reaches back to the keyframe before it, as packets
@@ -2124,7 +2227,8 @@ class ShareServer:
             output-side -ss 0 drops those packets instead.
             """
             if encoder is None:
-                pre, out, drop_lead_in = [], ["-c", "copy"], []
+                drop_audio = ["-bsf:a", "noise=drop=lt(pts\\,0)"] if drop_lead_in_audio else []
+                pre, out, drop_lead_in = [], ["-c", "copy", *drop_audio], []
             else:
                 pre, out = _trim_encoder_args(encoder, bitrate)
                 drop_lead_in = ["-ss", "0"]
@@ -2150,9 +2254,9 @@ class ShareServer:
             except asyncio.TimeoutError:
                 return False, "ffmpeg timed out"
 
-        # Copy first: it is instant and lossless, and a cut that lands on a
-        # keyframe needs nothing else. When the copy would not play, re-encode
-        # into the clip's own codec, which is the only way to give the exact
+        # Copy first: it is instant and lossless, and between keyframes it
+        # still starts where the user cut, under an edit list. When the copy
+        # would not play, re-encode into the clip's own codec, for the exact
         # frame the user asked for. Seeking to the previous keyframe instead
         # would play, but it would silently hand back a clip that starts before
         # the chosen in-point (#172).
