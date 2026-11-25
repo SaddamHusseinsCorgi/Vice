@@ -24,6 +24,7 @@ import glob
 import html
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -555,6 +556,21 @@ def _trim_encoder_args(encoder: str,
         return [], ["-c:v", encoder, "-crf", "30", *cap, "-preset", "8", "-c:a", "copy"]
     crf = "23" if encoder == "libx265" else "20"
     return [], ["-c:v", encoder, "-preset", "veryfast", "-crf", crf, *cap, "-c:a", "copy"]
+
+
+def _trim_timeout(length: float) -> int:
+    """Seconds one ffmpeg run of a *length* second trim may take. Flat limits
+    killed long trims part way, 15 minutes for a re-encode and 2 for a stream
+    copy of a big recording on a slow disk, so the limit grows with the trim.
+
+    Ten times the length, because a software re-encode of 4K60 is slow:
+    libx265 at Vice's settings takes about twice the clip's length on a
+    16-core desktop with nothing else running, and a smaller CPU, or a game
+    still running, makes that several times longer. A limit that kills a long
+    encode part way throws all of it away. The length is capped at a day, so
+    no range works out to an unbounded limit.
+    """
+    return max(900, round(min(length, 86400) * 10))
 
 
 def _trimmed_copy_path(path: Path) -> Path:
@@ -2102,7 +2118,9 @@ class ShareServer:
         # A copy keeps the original. Replacing it lost the rest of a session
         # recording for someone who expected Save trim to make a new clip (#255).
         as_copy = bool(body.get("copy"))
-        if end <= start:
+        # Python's JSON parser accepts NaN and Infinity, and the time limit is
+        # worked out from the length, which two huge finite ends can overflow.
+        if not math.isfinite(end - start) or end <= start:
             return web.json_response({"ok": False, "error": "end must be after start"})
 
         ext = path.suffix.lstrip(".") or "mp4"
@@ -2156,7 +2174,8 @@ class ShareServer:
         # frame the user asked for. Seeking to the previous keyframe instead
         # would play, but it would silently hand back a clip that starts before
         # the chosen in-point (#172).
-        ok, err = await _run(_trim_cmd(None), 120)
+        timeout = _trim_timeout(end - start)
+        ok, err = await _run(_trim_cmd(None), timeout)
         if ok:
             problem = await _trim_result_problem(tmp)
             if problem:
@@ -2169,7 +2188,7 @@ class ShareServer:
             candidates = await asyncio.to_thread(_trim_encoder_candidates, source_codec)
             bitrate = await _video_bitrate(path)
             for encoder in candidates:
-                ok, err = await _run(_trim_cmd(encoder, bitrate), 900)
+                ok, err = await _run(_trim_cmd(encoder, bitrate), timeout)
                 if not ok:
                     log.info("Trim of %s with %s failed: %s", path.name, encoder, err)
                     continue
