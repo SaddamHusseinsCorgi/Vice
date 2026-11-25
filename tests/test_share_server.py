@@ -1179,6 +1179,150 @@ class TrimKeyframeTests(unittest.IsolatedAsyncioTestCase):
                     "starts on an edit list before zero",
                 )
 
+    async def _trim_with_fake_gpu(self, hwaccels: frozenset[str], candidates: list[str],
+                                  card_decodes: bool = True, fails_on_card: bool = False,
+                                  hangs_on_card: bool = False,
+                                  ) -> tuple[list[list[str]], list[list[str]], mock.Mock]:
+        """Trim with *candidates* and return the ffmpeg trim commands it ran,
+        the GPU decode probes it ran, and the -hwaccels probe. The stream copy
+        fails, so a re-encode runs. The GPU decode probe answers
+        *card_decodes*. An NVENC run is stood in for by a copy of the source,
+        and with *fails_on_card* one that decodes on the card fails, like a
+        card out of memory mid-trim; with *hangs_on_card* it never exits and
+        its time limit is cut to half a second. A VAAPI run always
+        fails, like a machine without the render node; libx264 really runs."""
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._long_gop_source(root)
+            good = root / "good.mp4"
+            shutil.copy(src, good)
+            cfg = Config()
+            cfg.output.directory = str(root)
+            server = ShareServer(cfg)
+            server._clips["Vice_Clip_1"] = src
+
+            commands: list[list[str]] = []
+            probes: list[list[str]] = []
+            real_exec = asyncio.create_subprocess_exec
+            trim_out = ["-y", str(src.with_suffix(".trimming.mp4"))]
+
+            async def _exec(*cmd, **kwargs):
+                if "ffmpeg" in cmd and "-hwaccel" in cmd and cmd[-3:] == ("-f", "null", "-"):
+                    probes.append(list(cmd))
+                    return await real_exec("sh", "-c", "exit 0" if card_decodes else "exit 69",
+                                           **kwargs)
+                if list(cmd[-2:]) != trim_out:
+                    return await real_exec(*cmd, **kwargs)
+                commands.append(list(cmd))
+                if "h264_vaapi" in cmd or (fails_on_card and "-hwaccel" in cmd):
+                    return await real_exec("sh", "-c", "exit 1", **kwargs)
+                if hangs_on_card and "-hwaccel" in cmd:
+                    proc = await real_exec("sleep", "60", **kwargs)
+                    hanging.add(proc)
+                    return proc
+                if "h264_nvenc" in cmd:
+                    return await real_exec("cp", str(good), cmd[-1], **kwargs)
+                if "-c:v" not in cmd:  # the stream copy, refused so a re-encode runs
+                    return await real_exec("sh", "-c", "echo copy refused >&2; exit 1", **kwargs)
+                return await real_exec(*cmd, **kwargs)
+
+            real_communicate = share_mod.communicate_with_timeout
+            hanging: set = set()
+
+            async def _communicate(proc, timeout):
+                return await real_communicate(proc, 0.5 if proc in hanging else timeout)
+
+            req = mock.MagicMock()
+            req.match_info = {"slug": "Vice_Clip_1"}
+            req.json = mock.AsyncMock(return_value={"start": 2.0, "end": 4.0})
+            with mock.patch.object(share_mod, "_purge_slug_thumbs"), \
+                 mock.patch.object(share_mod, "_purge_slug_proxies"), \
+                 mock.patch.object(share_mod, "communicate_with_timeout", new=_communicate), \
+                 mock.patch.object(share_mod, "_trim_encoder_candidates",
+                                   return_value=candidates), \
+                 mock.patch.object(share_mod, "_available_hwaccels",
+                                   return_value=hwaccels) as hwaccel_probe, \
+                 mock.patch("asyncio.create_subprocess_exec", new=_exec), \
+                 mock.patch.object(server, "_broadcast_clip", new=mock.AsyncMock()):
+                resp = await server._api_trim(req)
+
+            self.assertTrue(json.loads(resp.text)["ok"], resp.text)
+            return commands, probes, hwaccel_probe
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_nvenc_decodes_on_the_card_when_it_can(self) -> None:
+        (copy, nvenc), probes, _ = await self._trim_with_fake_gpu(
+            frozenset({"cuda"}), ["h264_nvenc", "libx264"])
+        (probe,) = probes
+        # One frame, decoded on the card, from the keyframe at the in-point:
+        # input options, and no accurate seek decoding up to the cut.
+        self.assertEqual(probe[probe.index("-hwaccel") + 1], "cuda")
+        self.assertIn("-xerror", probe)
+        for option in ("-hwaccel", "-noaccurate_seek", "-ss"):
+            self.assertLess(probe.index(option), probe.index("-i"), option)
+        self.assertEqual(probe[probe.index("-ss") + 1], "2.0")
+        self.assertEqual(probe[probe.index("-frames:v") + 1], "1")
+        self.assertNotIn("-hwaccel", copy)
+        self.assertLess(nvenc.index("-hwaccel"), nvenc.index("-i"))
+        self.assertEqual(nvenc[nvenc.index("-hwaccel") + 1], "cuda")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_nvenc_decodes_on_the_cpu_when_the_card_cannot(self) -> None:
+        """12-bit or 4:4:4 AV1, or AV1 before RTX 30: the probe says no, and
+        NVENC runs once with a CPU decode instead of failing or hanging."""
+        (copy, nvenc), probes, _ = await self._trim_with_fake_gpu(
+            frozenset({"cuda"}), ["h264_nvenc", "libx264"], card_decodes=False)
+        self.assertEqual(len(probes), 1)
+        self.assertNotIn("-hwaccel", nvenc)
+        self.assertIn("h264_nvenc", nvenc)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_nvenc_decodes_on_the_cpu_when_ffmpeg_has_no_cuda(self) -> None:
+        (copy, nvenc), probes, _ = await self._trim_with_fake_gpu(
+            frozenset({"vaapi"}), ["h264_nvenc"])
+        self.assertEqual(probes, [])
+        self.assertNotIn("-hwaccel", nvenc)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_nvenc_gets_a_cpu_decode_when_the_card_fails_mid_trim(self) -> None:
+        """The probe decoded one frame; the full run can still fail. NVENC
+        then runs once more with a CPU decode instead of losing its place to
+        a software encoder for the rest of the session."""
+        (copy, on_card, on_cpu), _, _ = await self._trim_with_fake_gpu(
+            frozenset({"cuda"}), ["h264_nvenc", "libx264"], fails_on_card=True)
+        self.assertIn("-hwaccel", on_card)
+        self.assertNotIn("-hwaccel", on_cpu)
+        self.assertIn("h264_nvenc", on_cpu)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_a_gpu_decode_that_times_out_is_not_run_again(self) -> None:
+        """A run that hit the time limit is not a decode problem, and a retry
+        would wait the whole limit a second time."""
+        (copy, on_card, x264), _, _ = await self._trim_with_fake_gpu(
+            frozenset({"cuda"}), ["h264_nvenc", "libx264"], hangs_on_card=True)
+        self.assertIn("-hwaccel", on_card)
+        self.assertIn("libx264", x264)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_no_probe_until_nvenc_is_reached(self) -> None:
+        """A software encoder remembered first, after NVENC failed once: no
+        GPU probe runs when it succeeds."""
+        (copy, x264), probes, hwaccel_probe = await self._trim_with_fake_gpu(
+            frozenset({"cuda"}), ["libx264", "h264_nvenc"])
+        self.assertIn("libx264", x264)
+        self.assertEqual(probes, [])
+        hwaccel_probe.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    async def test_no_probe_without_an_nvenc_candidate(self) -> None:
+        commands, probes, hwaccel_probe = await self._trim_with_fake_gpu(
+            frozenset({"cuda", "vaapi"}), ["h264_vaapi", "libx264"])
+        self.assertEqual(probes, [])
+        hwaccel_probe.assert_not_called()
+        self.assertEqual([("h264_vaapi" in cmd, "libx264" in cmd) for cmd in commands[1:]],
+                         [(True, False), (False, True)])
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
     async def test_an_unplayable_result_leaves_the_original_alone(self) -> None:
         """A trim Vice cannot decode must not reach the user's clip. Silently
@@ -1638,6 +1782,20 @@ class TrimEncoderTests(unittest.IsolatedAsyncioTestCase):
         # Audio survives whichever encoder wins.
         for encoder in ("hevc_nvenc", "hevc_vaapi", "libx265", "libx264", "libsvtav1"):
             self.assertIn("-c:a", share_mod._trim_encoder_args(encoder)[1])
+
+    def test_nvenc_decodes_on_the_card_when_ffmpeg_can(self) -> None:
+        import vice.share as share_mod
+        for encoder in ("h264_nvenc", "hevc_nvenc", "av1_nvenc"):
+            pre, out = share_mod._trim_encoder_args(encoder, None, frozenset({"cuda"}))
+            self.assertEqual(pre, ["-hwaccel", "cuda"], encoder)
+            self.assertEqual(out[:2], ["-c:v", encoder])
+            self.assertEqual(share_mod._trim_encoder_args(encoder, None, frozenset())[0],
+                             [], encoder)
+        for encoder in ("libx264", "libx265", "libsvtav1"):
+            self.assertEqual(share_mod._trim_encoder_args(encoder, None, frozenset({"cuda"}))[0],
+                             [], encoder)
+        self.assertEqual(share_mod._trim_encoder_args("hevc_vaapi", None, frozenset({"cuda"}))[0],
+                         share_mod._trim_encoder_args("hevc_vaapi")[0])
 
     def test_an_unknown_bitrate_leaves_the_arguments_as_they_were(self) -> None:
         import vice.share as share_mod

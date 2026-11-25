@@ -146,6 +146,12 @@ class MediaProbeLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_decode_cancel_reaps_child(self):
         await self._interrupted_probe(share._decode_complaint, cancel=True)
 
+    async def test_gpu_decode_probe_timeout_reaps_child(self):
+        await self._interrupted_probe(lambda path: share._gpu_decodes(path, 0.0), cancel=False)
+
+    async def test_gpu_decode_probe_cancel_reaps_child(self):
+        await self._interrupted_probe(lambda path: share._gpu_decodes(path, 0.0), cancel=True)
+
 
 class PreviewLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def _interrupted_conversion(self, *, cancel):

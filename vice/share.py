@@ -53,9 +53,9 @@ from .media import communicate_with_timeout, probe_media, probe_media_detailed
 from .playlists import (IMAGE_PREFIX, PlaylistStore, build_tag_index,
                         image_slug)
 from .recorder import (IMAGE_EXTS, KEEP_ALL_STREAMS, _available_encoders,
-                       _is_nvidia, filename_tag, list_display_options,
-                       list_gsr_audio_sources, next_image_path,
-                       slugify_clip_name)
+                       _available_hwaccels, _is_nvidia, filename_tag,
+                       list_display_options, list_gsr_audio_sources,
+                       next_image_path, slugify_clip_name)
 from .config import DISCORD_SIZE_CHOICES
 from .runtime import actual_home_dir, load_user_systemd_env, resolve_path, session_launch_env
 
@@ -526,8 +526,8 @@ def _remember_trim_encoder(vcodec: str, encoder: str) -> None:
         picked.insert(0, encoder)
 
 
-def _trim_encoder_args(encoder: str,
-                       bitrate: Optional[int] = None) -> tuple[list[str], list[str]]:
+def _trim_encoder_args(encoder: str, bitrate: Optional[int] = None,
+                       hwaccels: frozenset[str] = frozenset()) -> tuple[list[str], list[str]]:
     """(arguments before -i, arguments after) for one trim encoder.
 
     Quality is per encoder because the scales are not comparable: x265 at 23
@@ -539,12 +539,18 @@ def _trim_encoder_args(encoder: str,
     known the re-encode is capped at it, so a trim cannot come back larger
     per second than the recording the user tuned (#256). VAAPI's constant QP
     ignores a cap, so it targets the bitrate instead.
+
+    *hwaccels* is the hardware decoding to use, "cuda" or nothing.
     """
     cap = ([] if not bitrate else
            ["-maxrate", str(bitrate), "-bufsize", str(bitrate)])
     if encoder.endswith("_nvenc"):
-        return [], ["-c:v", encoder, "-rc", "vbr", "-cq", "22", *cap, "-preset", "p4",
-                    "-c:a", "copy"]
+        # Decode on the card as well, or the CPU decodes every frame. Only when
+        # the card can decode the source (_gpu_decodes): for AV1 ffmpeg has no
+        # CPU fallback under -hwaccel cuda.
+        return (["-hwaccel", "cuda"] if "cuda" in hwaccels else [],
+                ["-c:v", encoder, "-rc", "vbr", "-cq", "22", *cap, "-preset", "p4",
+                 "-c:a", "copy"])
     if encoder.endswith("_vaapi"):
         rate = (["-rc_mode", "VBR", "-b:v", str(bitrate), "-maxrate", str(bitrate)]
                 if bitrate else ["-qp", "22"])
@@ -612,6 +618,38 @@ async def _video_bitrate(path: Path) -> Optional[int]:
     except ValueError:
         return None
     return rate if rate > 0 else None
+
+
+async def _gpu_decodes(path: Path, start: float) -> bool:
+    """Whether the card decodes *path* at *start*, tried on one frame.
+
+    NVENC encoding and the card's decoder do not cover the same clips: no
+    NVIDIA card decodes 4:4:4 or 12-bit AV1, and none before RTX 30 decodes
+    AV1 at all, yet ffmpeg lists av1_nvenc wherever it was built with it.
+    Under -hwaccel cuda ffmpeg then picks its hardware-only AV1 decoder,
+    which does not fall back to the CPU, and ffmpeg 6.1 (Ubuntu 24.04) does
+    not even exit: it spins until the trim times out. One frame, from the
+    keyframe at or before *start* (-noaccurate_seek, so nothing up to the
+    in-point is decoded), answers in well under a second either way, and
+    -xerror stops at the first error rather than reading on to the end.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-xerror", "-hwaccel", "cuda",
+            "-noaccurate_seek", "-ss", str(start), "-i", str(path), "-map", "0:v:0",
+            "-frames:v", "1", "-f", "null", "-",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await communicate_with_timeout(proc, timeout=30)
+    except (asyncio.TimeoutError, OSError) as exc:
+        log.debug("GPU decode probe of %s failed: %s", path.name, exc)
+        return False
+    if proc.returncode != 0:
+        log.debug("The card does not decode %s, decoding on the CPU: %s",
+                  path.name, (stderr or b"").decode(errors="replace")[:300].strip())
+        return False
+    return True
 
 
 async def _first_video_packet(path: Path) -> Optional[tuple[float, str]]:
@@ -2110,7 +2148,8 @@ class ShareServer:
         faststart = ["-movflags", "+faststart"] if ext == "mp4" else []
         source_codec = (await self._get_meta(slug, path)).get("vcodec", "")
 
-        def _trim_cmd(encoder: Optional[str], bitrate: Optional[int] = None) -> list[str]:
+        def _trim_cmd(encoder: Optional[str], bitrate: Optional[int] = None,
+                      hwaccels: frozenset[str] = frozenset()) -> list[str]:
             """Stream copy when *encoder* is None, otherwise re-encode the video
             with it. Audio is copied either way, so every recorded track
             survives at its original quality.
@@ -2126,7 +2165,7 @@ class ShareServer:
             if encoder is None:
                 pre, out, drop_lead_in = [], ["-c", "copy"], []
             else:
-                pre, out = _trim_encoder_args(encoder, bitrate)
+                pre, out = _trim_encoder_args(encoder, bitrate, hwaccels)
                 drop_lead_in = ["-ss", "0"]
             return [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", *pre,
@@ -2168,8 +2207,22 @@ class ShareServer:
         if problem:
             candidates = await asyncio.to_thread(_trim_encoder_candidates, source_codec)
             bitrate = await _video_bitrate(path)
+            card_decodes: Optional[bool] = None  # asked when NVENC is reached
             for encoder in candidates:
-                ok, err = await _run(_trim_cmd(encoder, bitrate), 900)
+                hwaccels: frozenset[str] = frozenset()
+                if encoder.endswith("_nvenc"):
+                    if card_decodes is None:
+                        card_decodes = ("cuda" in await asyncio.to_thread(_available_hwaccels)
+                                        and await _gpu_decodes(path, start))
+                    if card_decodes:
+                        hwaccels = frozenset({"cuda"})
+                ok, err = await _run(_trim_cmd(encoder, bitrate, hwaccels), 900)
+                if not ok and hwaccels and err != "ffmpeg timed out":
+                    # The probe decoded one frame; the full run can still fail,
+                    # out of video memory next to a game and the recorder.
+                    log.info("Trim of %s with %s and GPU decoding failed: %s",
+                             path.name, encoder, err)
+                    ok, err = await _run(_trim_cmd(encoder, bitrate), 900)
                 if not ok:
                     log.info("Trim of %s with %s failed: %s", path.name, encoder, err)
                     continue

@@ -1661,6 +1661,35 @@ def _available_encoders() -> set[str]:
         return set()
 
 
+@lru_cache(maxsize=1)
+def _probe_hwaccels() -> frozenset[str]:
+    """ffmpeg's hardware device types, from stdout only, as for
+    _available_encoders, so a warning cannot read as a method. Raises when
+    ffmpeg cannot be asked, which lru_cache does not keep."""
+    out = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-hwaccels"], stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, timeout=5.0, check=True,
+    ).stdout
+    lines = [line.strip() for line in out.splitlines()]
+    after = lines[lines.index("Hardware acceleration methods:") + 1:]
+    return frozenset(v for v in after if re.fullmatch(r"[a-z0-9_]+", v))
+
+
+def _available_hwaccels() -> frozenset[str]:
+    """ffmpeg's hardware device types (cuda, vaapi, ...).
+
+    A build can have NVENC without the cuda device type, and -hwaccel cuda then
+    stops ffmpeg before it reads a frame. An empty set means "could not tell",
+    and callers decode on the CPU as they always have. Only an answer is kept,
+    so a probe that timed out once under load is asked again next time.
+    """
+    try:
+        return _probe_hwaccels()
+    except Exception as exc:
+        log.debug("ffmpeg -hwaccels failed: %s", exc)
+        return frozenset()
+
+
 def choose_encoder(preferred: str) -> str:
     """
     Resolve 'auto' or validate a user-specified encoder.

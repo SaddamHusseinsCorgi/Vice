@@ -52,6 +52,8 @@ from vice.recorder import (
     list_display_options,
     list_gsr_audio_sources,
     _wait_for_finalized_clip,
+    _available_hwaccels,
+    _probe_hwaccels,
     _encoder_flags,
     _gsr_codec_for_encoder,
     _next_clip_path,
@@ -1367,6 +1369,45 @@ class GSRCodecCapabilityTests(unittest.TestCase):
 
 async def _no_stderr_reader() -> None:
     return None
+
+
+class FfmpegHwaccelTests(unittest.TestCase):
+    """Trims decode on the GPU only when ffmpeg was built to."""
+
+    def setUp(self) -> None:
+        _probe_hwaccels.cache_clear()
+        self.addCleanup(_probe_hwaccels.cache_clear)
+
+    def test_hwaccels_listing_is_parsed(self) -> None:
+        listing = "Hardware acceleration methods:\nvdpau\ncuda\nvaapi\n\n"
+        done = subprocess.CompletedProcess([], 0, stdout=listing)
+        with mock.patch("vice.recorder.subprocess.run", return_value=done) as run:
+            self.assertEqual(_available_hwaccels(), frozenset({"vdpau", "cuda", "vaapi"}))
+        # stderr never joins the listing, so a warning cannot read as a method.
+        self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+    def test_failed_probe_reads_as_no_opinion(self) -> None:
+        with mock.patch("vice.recorder.subprocess.run",
+                        side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
+            self.assertEqual(_available_hwaccels(), frozenset())
+
+    def test_an_answer_is_kept(self) -> None:
+        listing = "Hardware acceleration methods:\ncuda\n\n"
+        done = subprocess.CompletedProcess([], 0, stdout=listing)
+        with mock.patch("vice.recorder.subprocess.run", return_value=done) as run:
+            _available_hwaccels()
+            _available_hwaccels()
+        run.assert_called_once()
+
+    def test_a_failed_probe_is_asked_again(self) -> None:
+        """A probe that timed out once under load must not turn GPU decoding
+        off until Vice restarts."""
+        listing = "Hardware acceleration methods:\ncuda\n\n"
+        answers = [subprocess.TimeoutExpired("ffmpeg", 5.0),
+                   subprocess.CompletedProcess([], 0, stdout=listing)]
+        with mock.patch("vice.recorder.subprocess.run", side_effect=answers):
+            self.assertEqual(_available_hwaccels(), frozenset())
+            self.assertEqual(_available_hwaccels(), frozenset({"cuda"}))
 
 
 class GSRStartFallbackTests(unittest.IsolatedAsyncioTestCase):
