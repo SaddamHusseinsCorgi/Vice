@@ -42,6 +42,14 @@ class NixPackageListsXdgUtils(unittest.TestCase):
         lines = [ln.split("#", 1)[0].strip() for ln in match.group(1).splitlines()]
         self.assertIn("xdg-utils", lines)
 
+    def test_coreutils_is_in_runtime_deps(self) -> None:
+        # Trims run ffmpeg through nice.
+        self.assertRegex(self.text.split("}:", 1)[0], r"\bcoreutils,")
+        match = re.search(r"runtimeDeps\s*=\s*\[(.*?)\]", self.text, re.S)
+        self.assertIsNotNone(match, "runtimeDeps list not found")
+        lines = [ln.split("#", 1)[0].strip() for ln in match.group(1).splitlines()]
+        self.assertIn("coreutils", lines)
+
     def test_the_check_flags_use_the_current_argument(self) -> None:
         # nixos-unstable refuses to evaluate unittestFlagsArray (#299).
         self.assertNotIn("unittestFlagsArray", self.text)

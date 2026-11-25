@@ -1211,6 +1211,76 @@ class TrimKeyframeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(src.read_bytes(), before)
             self.assertFalse(list(root.glob("*.trimming.*")))
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe") and shutil.which("nice"),
+                         "ffmpeg or nice not installed")
+    async def test_trims_run_at_low_priority(self) -> None:
+        """A software re-encode must not take the CPU from a running game."""
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._long_gop_source(root)
+            cfg = Config()
+            cfg.output.directory = str(root)
+            server = ShareServer(cfg)
+            server._clips["Vice_Clip_1"] = src
+
+            spawned = []
+            real_exec = asyncio.create_subprocess_exec
+
+            async def _recording_exec(*cmd, **kwargs):
+                spawned.append(list(cmd))
+                if "ffmpeg" in cmd and ".trimming." in cmd[-1] and "-c:v" not in cmd:
+                    # Fail the stream copy, so the re-encode runs whatever the cut.
+                    return await real_exec("sh", "-c", "echo copy refused >&2; exit 1", **kwargs)
+                return await real_exec(*cmd, **kwargs)
+
+            req = mock.MagicMock()
+            req.match_info = {"slug": "Vice_Clip_1"}
+            req.json = mock.AsyncMock(return_value={"start": 2.0, "end": 4.0})
+            with mock.patch.object(share_mod, "_purge_slug_thumbs"), \
+                 mock.patch.object(share_mod, "_purge_slug_proxies"), \
+                 mock.patch.object(share_mod, "_trim_encoder_candidates",
+                                   return_value=["libx264"]), \
+                 mock.patch.object(server, "_broadcast_clip", new=mock.AsyncMock()), \
+                 mock.patch("asyncio.create_subprocess_exec", new=_recording_exec):
+                resp = await server._api_trim(req)
+
+            self.assertTrue(json.loads(resp.text)["ok"], resp.text)
+            trims = [cmd for cmd in spawned if cmd[-2:] == ["-y", str(src.with_suffix(".trimming.mp4"))]]
+            self.assertEqual(len(trims), 2, "the copy and the re-encode")
+            self.assertIn("libx264", trims[1])
+            for cmd in trims:
+                self.assertEqual(cmd[:4], ["nice", "-n", "10", "ffmpeg"])
+
+    async def test_a_program_that_cannot_start_fails_the_trim_cleanly(self) -> None:
+        """Without nice or ffmpeg on PATH the trim says why instead of a 500."""
+        import vice.share as share_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "Vice_Clip_1.mp4"
+            src.write_bytes(b"not really a video")
+            cfg = Config()
+            cfg.output.directory = str(root)
+            server = ShareServer(cfg)
+            server._clips["Vice_Clip_1"] = src
+
+            async def _missing(*cmd, **kwargs):
+                raise FileNotFoundError(2, "No such file or directory", cmd[0])
+
+            req = mock.MagicMock()
+            req.match_info = {"slug": "Vice_Clip_1"}
+            req.json = mock.AsyncMock(return_value={"start": 2.0, "end": 4.0})
+            with mock.patch.object(share_mod, "_trim_encoder_candidates",
+                                   return_value=["libx264"]), \
+                 mock.patch.object(server, "_get_meta", new=mock.AsyncMock(return_value={})), \
+                 mock.patch.object(share_mod, "_video_bitrate", new=mock.AsyncMock(return_value=None)), \
+                 mock.patch("asyncio.create_subprocess_exec", new=_missing):
+                resp = await server._api_trim(req)
+
+            body = json.loads(resp.text)
+            self.assertFalse(body["ok"])
+            self.assertIn("No such file", body["error"])
+            self.assertEqual(src.read_bytes(), b"not really a video")
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
     async def test_trim_between_keyframes_still_yields_a_playable_exact_cut(self) -> None:

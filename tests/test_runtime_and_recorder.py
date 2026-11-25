@@ -3600,6 +3600,60 @@ class AudioTrackPreservationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self._audio_stream_count(clip), 2)
 
     @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe") and shutil.which("nice"),
+        "ffmpeg or nice not installed",
+    )
+    async def test_trim_on_save_runs_at_low_priority(self) -> None:
+        """Saving a clip trims it while the game is still being played, and the
+        software re-encode is the run that would take the CPU from it."""
+        from vice.recorder import _trim_to_last_n_seconds
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            clip = Path(tmpdir) / "Vice_Clip_1.mp4"
+            self._make_two_track_clip(clip)
+            trims = []
+            real_exec = asyncio.create_subprocess_exec
+
+            async def _recording_exec(*cmd, **kwargs):
+                if cmd[-1] != str(clip.with_suffix(".trim.mp4")) or "ffmpeg" not in cmd:
+                    return await real_exec(*cmd, **kwargs)
+                trims.append(list(cmd))
+                if "copy" in cmd:  # make the copy fail, so the re-encode runs
+                    return await real_exec("sh", "-c", "echo copy failed >&2; exit 1", **kwargs)
+                return await real_exec(*cmd, **kwargs)
+
+            with mock.patch("asyncio.create_subprocess_exec", new=_recording_exec):
+                await _trim_to_last_n_seconds(clip, 3)
+
+            self.assertEqual(len(trims), 2)
+            self.assertIn("libx264", trims[1])
+            # The niced re-encode did the trim, rather than failing quietly.
+            self.assertEqual(self._audio_stream_count(clip), 2)
+            duration = float(subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", str(clip)], capture_output=True, text=True).stdout)
+            self.assertLess(duration, 4.0)
+            for cmd in trims:
+                self.assertEqual(cmd[:4], ["nice", "-n", "10", "ffmpeg"])
+
+    async def test_a_trim_on_save_that_cannot_start_keeps_the_whole_clip(self) -> None:
+        from vice.recorder import _trim_to_last_n_seconds
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            clip = Path(tmpdir) / "Vice_Clip_1.mp4"
+            clip.write_bytes(b"not really a video")
+            before = clip.read_bytes()
+
+            async def _missing(*cmd, **kwargs):
+                raise FileNotFoundError(2, "No such file or directory", cmd[0])
+
+            with mock.patch("vice.recorder._get_duration", new=mock.AsyncMock(return_value=6.0)), \
+                 mock.patch("asyncio.create_subprocess_exec", new=_missing):
+                self.assertEqual(await _trim_to_last_n_seconds(clip, 3), clip)
+
+            self.assertEqual(clip.read_bytes(), before)
+
+    @unittest.skipUnless(
         shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed"
     )
     async def test_volume_mix_balances_both_tracks_into_one(self) -> None:

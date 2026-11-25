@@ -11,7 +11,7 @@ try:
 except ModuleNotFoundError:
     from tests import _sandbox  # noqa: F401
 
-from vice.media import cleanup_temp_files, get_duration, probe_media
+from vice.media import cleanup_temp_files, get_duration, low_priority, probe_media
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
@@ -153,6 +153,16 @@ class RemuxGuardTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(replaced)
             self.assertEqual(original.read_bytes(), b"y" * 9_800)
+
+
+class LowPriorityTests(unittest.TestCase):
+    def test_trims_run_through_nice(self) -> None:
+        with mock.patch("vice.media.shutil.which", return_value="/usr/bin/nice"):
+            self.assertEqual(low_priority(), ["nice", "-n", "10"])
+
+    def test_without_nice_ffmpeg_runs_as_it_always_has(self) -> None:
+        with mock.patch("vice.media.shutil.which", return_value=None):
+            self.assertEqual(low_priority(), [])
 
 
 if __name__ == "__main__":

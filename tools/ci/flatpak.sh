@@ -42,7 +42,7 @@ gi.require_version(\"GtkLayerShell\", \"0.1\")
 from gi.repository import Gtk, GtkLayerShell
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 "
-        for tool in xdotool xprop wmctrl wl-copy xclip ffmpeg ffprobe paplay flatpak-spawn vice vice-app; do
+        for tool in xdotool xprop wmctrl wl-copy xclip ffmpeg ffprobe nice paplay flatpak-spawn vice vice-app; do
             command -v "$tool" >/dev/null || { echo "missing in the Flatpak: $tool"; exit 1; }
         done
         test -x /app/bin/QtWebEngineProcess

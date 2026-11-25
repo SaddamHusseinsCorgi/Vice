@@ -49,7 +49,8 @@ from .editor import (DISCORD_MAX_BYTES, DISCORD_MAX_MB, DiscordTooLarge, EditorP
                      default_export_name, discord_bitrates, project_extent,
                      sanitize_export_name, text_file_contents,
                      validate_project)
-from .media import communicate_with_timeout, probe_media, probe_media_detailed
+from .media import (communicate_with_timeout, low_priority, probe_media,
+                    probe_media_detailed)
 from .playlists import (IMAGE_PREFIX, PlaylistStore, build_tag_index,
                         image_slug)
 from .recorder import (IMAGE_EXTS, KEEP_ALL_STREAMS, _available_encoders,
@@ -2122,6 +2123,9 @@ class ShareServer:
             refuses the file with "unfixable negative timestamp", which is the
             QtWebEngine 6.4 that Ubuntu 24.04 and Pop!_OS ship (#246). The
             output-side -ss 0 drops those packets instead.
+
+            ffmpeg runs at low priority (low_priority), so a software re-encode
+            does not take the CPU from a game that is still being played.
             """
             if encoder is None:
                 pre, out, drop_lead_in = [], ["-c", "copy"], []
@@ -2129,6 +2133,7 @@ class ShareServer:
                 pre, out = _trim_encoder_args(encoder, bitrate)
                 drop_lead_in = ["-ss", "0"]
             return [
+                *low_priority(),
                 "ffmpeg", "-hide_banner", "-loglevel", "error", *pre,
                 "-ss", str(start), "-i", str(path), *drop_lead_in,
                 "-t",  str(end - start),
@@ -2149,6 +2154,8 @@ class ShareServer:
                 return proc.returncode == 0, (stderr or b"").decode()[:300]
             except asyncio.TimeoutError:
                 return False, "ffmpeg timed out"
+            except OSError as exc:
+                return False, str(exc)
 
         # Copy first: it is instant and lossless, and a cut that lands on a
         # keyframe needs nothing else. When the copy would not play, re-encode

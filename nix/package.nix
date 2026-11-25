@@ -3,6 +3,7 @@
   python3Packages,
   qt6,
   makeWrapper,
+  coreutils,
   ffmpeg,
   gpu-screen-recorder,
   wf-recorder,
@@ -20,6 +21,8 @@
 
 let
   runtimeDeps = [
+    # Trims run ffmpeg through nice, which the NixOS service PATH lacks.
+    coreutils
     ffmpeg
     gpu-screen-recorder
     wf-recorder

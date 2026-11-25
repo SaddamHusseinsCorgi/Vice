@@ -11,11 +11,21 @@ import asyncio
 import json
 import logging
 import math
+import shutil
 from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
 log = logging.getLogger("vice.media")
+
+
+def low_priority() -> list[str]:
+    """Prefix for an ffmpeg trim, so a software re-encode does not take the CPU
+    from a game that is still being played. nice replaces itself with ffmpeg,
+    so the process the caller holds, and kills, is still ffmpeg. Without nice
+    on PATH the command runs as it always has."""
+    return ["nice", "-n", "10"] if shutil.which("nice") else []
+
 
 # Suffix patterns for temp files written during in-place edits
 # (trim / watermark / remux). Leftovers mean a previous run was

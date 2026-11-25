@@ -38,7 +38,7 @@ from typing import Callable, List, Optional
 from . import active_window
 from .config import Config
 from .media import get_duration as _get_duration
-from .media import probe_media_detailed
+from .media import low_priority, probe_media_detailed
 from .runtime import host_argv, in_vice_flatpak, recover_wayland_display, resolve_path
 
 log = logging.getLogger("vice.recorder")
@@ -2252,6 +2252,7 @@ async def _trim_to_last_n_seconds(path: Path, seconds: int) -> Path:
 
     def _copy_trim_cmd() -> list[str]:
         return [
+            *low_priority(),
             "ffmpeg", "-hide_banner", "-loglevel", "error",
             "-ss", str(start), "-i", str(path),
             "-t", str(seconds),
@@ -2264,6 +2265,7 @@ async def _trim_to_last_n_seconds(path: Path, seconds: int) -> Path:
 
     def _reencode_trim_cmd() -> list[str]:
         return [
+            *low_priority(),
             "ffmpeg", "-hide_banner", "-loglevel", "error",
             "-ss", str(start), "-i", str(path),
             "-t", str(seconds),
@@ -2286,6 +2288,8 @@ async def _trim_to_last_n_seconds(path: Path, seconds: int) -> Path:
             return proc.returncode == 0, err
         except asyncio.TimeoutError:
             return False, "trim command timed out"
+        except OSError as exc:
+            return False, str(exc)
 
     # ffmpeg exiting cleanly is not proof the trim worked. A file whose frames
     # all share one timestamp trims "successfully" to a single frame, and this
